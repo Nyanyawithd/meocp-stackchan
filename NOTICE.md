@@ -1,5 +1,7 @@
 # Third-party notices
 
+**English** | [中文](NOTICE.zh-CN.md)
+
 This is an unofficial source patch. It contains upstream code in diff context,
 deletions and modifications, plus one vendored Apache-2.0 source file. It does
 not include official artwork, fonts, speech models, binary firmware or services.

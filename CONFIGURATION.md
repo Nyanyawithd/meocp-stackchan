@@ -1,5 +1,7 @@
 # Body backend configuration
 
+**English** | [中文](CONFIGURATION.zh-CN.md)
+
 The two Body Kconfig options default to empty. Set them in the git-ignored
 `firmware/sdkconfig.defaults.local`, or through `idf.py menuconfig`:
 

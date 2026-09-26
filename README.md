@@ -1,5 +1,7 @@
 # StackChan Body v1.6.0 — release revision r1
 
+**English** | [中文](README.zh-CN.md)
+
 **Unofficial community patch by Nyanyawithd.** Not produced, endorsed or supported
 by M5Stack or the xiaozhi-esp32 project. See [NOTICE.md](NOTICE.md).
 

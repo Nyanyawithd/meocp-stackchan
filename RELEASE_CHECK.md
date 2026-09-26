@@ -1,5 +1,7 @@
 # r1 verification record
 
+**English** | [中文](RELEASE_CHECK.zh-CN.md)
+
 Date: 2026-09-27. Source package author: Nyanyawithd.
 
 - Original package contents were retained separately; this is release revision r1.

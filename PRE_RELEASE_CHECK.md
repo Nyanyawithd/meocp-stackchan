@@ -1,5 +1,7 @@
 # Source-package release checklist
 
+**English** | [中文](PRE_RELEASE_CHECK.zh-CN.md)
+
 - Review the exact files to be published using a packaging allowlist.
 - Keep local configurations, denylist values, build products, private audit notes,
   Git history and diagnostic logs out of the package.
