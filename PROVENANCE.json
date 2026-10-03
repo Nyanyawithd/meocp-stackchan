@@ -1,23 +1,40 @@
 {
-  "release_revision": "r1",
+  "release_revision": "v1.7.0",
+  "patch": {
+    "file": "stackchan-body-v1.7.0.patch",
+    "sha256": "4f1f787f3456d75dbb17e3643b1948d1b2e8ab0825bf85dffa7fb919cdf2e67d",
+    "files_changed": 25,
+    "insertions": 1305,
+    "deletions": 57
+  },
   "stackchan": {
     "repository": "https://github.com/m5stack/StackChan",
     "commit": "1b5765599fba8aaad1811d9a79358ccc7051f5f3",
-    "license_path": "firmware/LICENSE"
+    "license_path": "firmware/LICENSE",
+    "patch_apply_check": "passed",
+    "patch_reverse_check": "passed"
   },
   "esp_ml307": {
     "repository": "https://github.com/78/esp-ml307",
     "version": "3.6.4",
+    "version_pin": "==3.6.4",
+    "version_pin_where": "firmware/main/idf_component.yml (set by this patch)",
+    "baseline_tree_pin": "~3.6.4",
     "commit": "7bc2fd6d7a892f5536697677894e050ff0349a74",
     "source_path": "src/esp/esp_ssl.cc",
     "source_sha256": "d37ffe4b1dca5cdaba5059c44c606d93972adc5ed0f1d1e5610fbdf4e7b2e700",
     "license_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
     "notice_at_baseline": false,
-    "vendored_sha256": "da8547d9cfb97f4379c96df3a84351c4a60299246260ba36ba8a989c4fe63ab6"
+    "vendored_path": "firmware/patches/esp_ssl.cc",
+    "vendored_lines": 206,
+    "vendored_sha256": "28ff229c75cff5b8e0352e693f27ec117b7772c4ca4a3e614fb965aaaef2865d",
+    "license_verified": true
   },
   "xiaozhi": {
     "repository": "https://github.com/78/xiaozhi-esp32",
     "ref": "v2.2.4",
-    "license_sha256": "0a5a839033bfe18fe75d32b50d9d028912cf876f69ef59c2791aeb2971335d05"
-  }
+    "license_sha256": "0a5a839033bfe18fe75d32b50d9d028912cf876f69ef59c2791aeb2971335d05",
+    "license_verified": true
+  },
+  "verification_note": "Upstream and license SHA-256 values were recomputed from fresh clones of the pinned commits during v1.7.0 packaging rather than carried over from v1.6.0."
 }

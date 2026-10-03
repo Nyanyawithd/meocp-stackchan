@@ -25,6 +25,11 @@ must implement appropriate access control for audio, for example unpredictable,
 short-lived signed URLs, and must keep these URLs out of public logs. Backend
 implementation and enforcement are outside this source package.
 
+Photo uploads use `POST /device/photo/<photo_id>` on the same origin and **do**
+send the device Bearer token, because the image is bound to one photo job. The
+backend decides which photos a job may return and should rate-limit or require
+approval for capture if the deployment needs it.
+
 ## Credential handling
 
 The token is compiled into the firmware image. Keep local configuration, generated

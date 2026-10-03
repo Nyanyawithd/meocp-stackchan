@@ -23,6 +23,10 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 例如**不可预测的、短时效的签名 URL**，并且**不要让这些 URL 进入公开日志**。
 后端的具体实现与执行**不在本源码包范围内**。
 
+照片上传走同一 origin 下的 `POST /device/photo/<photo_id>`，并且**会发送**设备 Bearer
+token——因为图片与某一次拍照任务绑定。后端自行决定一次任务可以返回哪些照片；如果部署
+需要，也可以对拍照做限流或审批。
+
 ## 凭据处理
 
 token 会被**编译进固件镜像**。请让本地配置、生成的 `sdkconfig` / `sdkconfig.h`、构建目录、

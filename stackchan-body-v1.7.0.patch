@@ -1,4 +1,5 @@
 diff --git a/firmware/.gitignore b/firmware/.gitignore
+index 5c0083c..cef82bc 100644
 --- a/firmware/.gitignore
 +++ b/firmware/.gitignore
 @@ -63,5 +63,6 @@ obj/
@@ -9,6 +10,7 @@ diff --git a/firmware/.gitignore b/firmware/.gitignore
  
  xiaozhi-esp32/
 diff --git a/firmware/CMakeLists.txt b/firmware/CMakeLists.txt
+index 1733075..4e01741 100644
 --- a/firmware/CMakeLists.txt
 +++ b/firmware/CMakeLists.txt
 @@ -21,3 +21,14 @@ endif()
@@ -27,6 +29,7 @@ diff --git a/firmware/CMakeLists.txt b/firmware/CMakeLists.txt
 +    message(STATUS "StackChan: installed Body TLS endpoint fallback")
 +endif()
 diff --git a/firmware/fetch_repos.py b/firmware/fetch_repos.py
+index 17cc96f..cc9f0ed 100644
 --- a/firmware/fetch_repos.py
 +++ b/firmware/fetch_repos.py
 @@ -22,7 +22,8 @@ def clone_or_update_repo(
@@ -70,6 +73,7 @@ diff --git a/firmware/fetch_repos.py b/firmware/fetch_repos.py
 \ No newline at end of file
 +    fetch_dependencies()
 diff --git a/firmware/main/CMakeLists.txt b/firmware/main/CMakeLists.txt
+index 22cfebb..b1b0547 100644
 --- a/firmware/main/CMakeLists.txt
 +++ b/firmware/main/CMakeLists.txt
 @@ -297,6 +297,9 @@ idf_component_register(SRCS ${SOURCES}
@@ -82,7 +86,21 @@ diff --git a/firmware/main/CMakeLists.txt b/firmware/main/CMakeLists.txt
                          esp_driver_gpio
                          esp_driver_uart
                          esp_driver_spi
+diff --git a/firmware/main/idf_component.yml b/firmware/main/idf_component.yml
+--- a/firmware/main/idf_component.yml
++++ b/firmware/main/idf_component.yml
+@@ -23,7 +23,7 @@
+   78/esp-wifi-connect: ~3.1.1
+   espressif/esp_audio_effects: ~1.2.1
+   espressif/esp_audio_codec: ~2.4.1
+-  78/esp-ml307: ~3.6.4
++  78/esp-ml307: ==3.6.4
+   78/uart-eth-modem:
+     version: ~0.3.3
+     rules:
+
 diff --git a/firmware/main/Kconfig.projbuild b/firmware/main/Kconfig.projbuild
+index 89592a0..8425d3f 100644
 --- a/firmware/main/Kconfig.projbuild
 +++ b/firmware/main/Kconfig.projbuild
 @@ -11,6 +11,24 @@ config STACKCHAN_SERVER_URL
@@ -103,7 +121,7 @@ diff --git a/firmware/main/Kconfig.projbuild b/firmware/main/Kconfig.projbuild
 +    default ""
 +    help
 +        Set only in the git-ignored sdkconfig.defaults.local or menuconfig.
-+        Use a distinct random value, separate from tokens for other services.
++        Use a distinct random value from the Kelivo MCP token.
 +
 +endmenu
 +
@@ -112,9 +130,10 @@ diff --git a/firmware/main/Kconfig.projbuild b/firmware/main/Kconfig.projbuild
  config OTA_URL
 diff --git a/firmware/main/apps/app_body/app_body.cpp b/firmware/main/apps/app_body/app_body.cpp
 new file mode 100644
+index 0000000..9934d66
 --- /dev/null
 +++ b/firmware/main/apps/app_body/app_body.cpp
-@@ -0,0 +1,635 @@
+@@ -0,0 +1,725 @@
 +#include "app_body.h"
 +#include <ArduinoJson.hpp>
 +#include <assets/assets.h>
@@ -122,6 +141,7 @@ new file mode 100644
 +#include <board.h>
 +#include <audio/audio_codec.h>
 +#include <hal/board/cores3_audio_codec.h>
++#include <hal/board/stackchan_camera.h>
 +#include <esp_crt_bundle.h>
 +#include <esp_http_client.h>
 +#include <esp_heap_caps.h>
@@ -146,6 +166,7 @@ new file mode 100644
 +constexpr uint32_t kTickMs = 20;
 +constexpr int kAudioIoTimeoutMs = 10'000;
 +constexpr uint32_t kPrimaryAudioBudgetMs = 40'000;
++constexpr uint32_t kAlternateAudioBudgetMs = 12'000;
 +constexpr const char* kTag = "AppBody";
 +
 +bool valid_job_id(const std::string& id)
@@ -255,6 +276,16 @@ new file mode 100644
 +
 +void AppBody::onRunning()
 +{
++    if (_photo_active && !_photo_running) {
++        {
++            LvglLockGuard lock;
++            GetStackChan().motion().setModifyLock(false);
++            if (GetStackChan().hasAvatar()) GetStackChan().avatar().setModifyLock(false);
++        }
++        if (!_photo_ok) send_event("photo_failed", _photo_id);
++        _photo_active = false;
++        _photo_id.clear();
++    }
 +    if (!_connected && _job_active) {
 +        _audio_stop = true;
 +        _stop_requested = true;
@@ -323,7 +354,9 @@ new file mode 100644
 +    ArduinoJson::JsonDocument doc;
 +    if (ArduinoJson::deserializeJson(doc, message)) return;
 +    const std::string type = doc["type"].as<std::string>();
-+    if (type == "perform") {
++    if (type == "take_photo") {
++        handle_photo(doc["job_id"].as<std::string>(), doc["expires_at"].as<int64_t>());
++    } else if (type == "perform") {
 +        handle_perform(message);
 +    } else if (type == "stop") {
 +        const std::string job_id = doc["job_id"].as<std::string>();
@@ -376,7 +409,7 @@ new file mode 100644
 +    if (ArduinoJson::deserializeJson(doc, message)) return;
 +    const std::string job_id = doc["job_id"].as<std::string>();
 +    if (!valid_job_id(job_id)) return;
-+    if (_job_active || _audio_running) {
++    if (_job_active || _audio_running || _photo_active) {
 +        send_event("failed", job_id, "busy");
 +        return;
 +    }
@@ -611,7 +644,8 @@ new file mode 100644
 +        if (_audio_stop || _audio_result == 1) break;
 +
 +        const auto& origin = _audio_origins[origin_index];
-+        const uint32_t origin_budget = kPrimaryAudioBudgetMs;
++        const uint32_t origin_budget =
++            origin_index == 0 ? kPrimaryAudioBudgetMs : kAlternateAudioBudgetMs;
 +        const std::string host = origin.substr(8);
 +        std::vector<std::string> endpoints;
 +        addrinfo hints = {};
@@ -631,8 +665,10 @@ new file mode 100644
 +            freeaddrinfo(result);
 +        }
 +        if (endpoints.empty()) endpoints.push_back(host);
-+        // Give the configured origin a second resumable attempt after a
-+        // transient TLS failure or partial response.
++        // A failed TLS handshake or partial body is often transient on the direct
++        // device path. Give the primary origin a second resumable attempt. The
++        // alternate origin already has multiple resolved addresses and is not
++        // duplicated.
 +        if (origin_index == 0) {
 +            const auto first_pass = endpoints;
 +            endpoints.insert(endpoints.end(), first_pass.begin(), first_pass.end());
@@ -641,7 +677,6 @@ new file mode 100644
 +        for (const auto& endpoint : endpoints) {
 +            if (_audio_stop || _audio_result == 1) break;
 +            const uint32_t attempt_started = GetHAL().millis();
-+            mclog::tagInfo(kTag, "Trying audio download from byte {}", received);
 +            esp_http_client_config_t config = {};
 +            config.host = endpoint.c_str();
 +            config.port = 443;
@@ -720,9 +755,6 @@ new file mode 100644
 +                    }
 +                    codec->EnableOutput(false);
 +                }
-+            } else if (!_audio_stop) {
-+                mclog::tagWarn(kTag, "Audio attempt ended after {} of {} bytes", received,
-+                               _expected_audio_bytes);
 +            }
 +        }
 +    }
@@ -735,6 +767,8 @@ new file mode 100644
 +
 +void AppBody::onClose()
 +{
++    while (_photo_running) vTaskDelay(pdMS_TO_TICKS(20));
++    _photo_active = false;
 +    _audio_stop = true;
 +    while (_audio_running) vTaskDelay(pdMS_TO_TICKS(20));
 +    _socket.reset();
@@ -750,11 +784,87 @@ new file mode 100644
 +    _idle_motion_modifier = -1;
 +    _idle_expression_modifier = -1;
 +}
++
++void AppBody::handle_photo(const std::string& id, int64_t expires_at)
++{
++    if (!valid_job_id(id)) return;
++    const time_t now = time(nullptr);
++    if (_job_active || _audio_running || _photo_active ||
++        (now > 1700000000 && expires_at < now)) {
++        send_event("photo_failed", id);
++        return;
++    }
++    {
++        LvglLockGuard lock;
++        GetStackChan().motion().stop();
++        GetStackChan().motion().setModifyLock(true);
++        if (GetStackChan().hasAvatar()) GetStackChan().avatar().setModifyLock(true);
++    }
++    _photo_id = id;
++    _photo_active = true;
++    _photo_ok = false;
++    _photo_running = true;
++    if (xTaskCreate(photo_entry, "body_photo", 16384, this, 3, nullptr) != pdPASS) {
++        _photo_running = false;
++    }
++}
++
++void AppBody::photo_entry(void* context)
++{
++    auto* self = static_cast<AppBody*>(context);
++    self->_photo_ok = self->run_photo();
++    self->_photo_running = false;
++    vTaskDelete(nullptr);
++}
++
++bool AppBody::run_photo()
++{
++    vTaskDelay(pdMS_TO_TICKS(350));
++    auto* camera = static_cast<StackChanCamera*>(Board::GetInstance().GetCamera());
++    if (!camera || !camera->CaptureForBody()) return false;
++    constexpr size_t max_jpeg = 524288;
++    auto* data = static_cast<uint8_t*>(heap_caps_malloc(max_jpeg, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++    if (!data) return false;
++    struct Output { uint8_t* data; size_t size; bool overflow; } output{data, 0, false};
++    const bool encoded = image_to_jpeg_cb(
++        const_cast<uint8_t*>(camera->GetFrameData()), camera->GetFrameSize(),
++        camera->GetFrameWidth(), camera->GetFrameHeight(), camera->GetFrameFormat(), 75,
++        [](void* arg, size_t index, const void* chunk, size_t len) -> size_t {
++            auto* out = static_cast<Output*>(arg);
++            if (index > 524288 || len > 524288 - index) { out->overflow = true; return 0; }
++            if (len) memcpy(out->data + index, chunk, len);
++            out->size = std::max(out->size, index + len);
++            return len;
++        }, &output);
++    bool ok = false;
++    if (encoded && !output.overflow && output.size > 0) {
++        const std::string url = _origin + "/device/photo/" + _photo_id;
++        esp_http_client_config_t config = {};
++        config.url = url.c_str();
++        config.crt_bundle_attach = esp_crt_bundle_attach;
++        config.timeout_ms = 12000;
++        config.disable_auto_redirect = true;
++        auto client = esp_http_client_init(&config);
++        if (client) {
++            const std::string auth = std::string("Bearer ") + CONFIG_STACKCHAN_BODY_DEVICE_TOKEN;
++            esp_http_client_set_method(client, HTTP_METHOD_POST);
++            esp_http_client_set_header(client, "Authorization", auth.c_str());
++            esp_http_client_set_header(client, "Content-Type", "image/jpeg");
++            esp_http_client_set_post_field(client, reinterpret_cast<const char*>(data), output.size);
++            ok = esp_http_client_perform(client) == ESP_OK && esp_http_client_get_status_code(client) == 204;
++            esp_http_client_cleanup(client);
++        }
++    }
++    heap_caps_free(data);
++    mclog::tagInfo(kTag, "Photo upload {} ({} bytes)", ok ? "completed" : "failed", output.size);
++    return ok;
++}
 diff --git a/firmware/main/apps/app_body/app_body.h b/firmware/main/apps/app_body/app_body.h
 new file mode 100644
+index 0000000..716ef98
 --- /dev/null
 +++ b/firmware/main/apps/app_body/app_body.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,84 @@
 +/* StackChan Body mode: remote expression, bounded motion, and speech playback. */
 +#pragma once
 +
@@ -797,6 +907,13 @@ new file mode 100644
 +    bool start_audio(const std::string& path, size_t expected_bytes);
 +    void run_audio();
 +    static void audio_entry(void* context);
++    void handle_photo(const std::string& id, int64_t expires_at);
++    static void photo_entry(void* context);
++    bool run_photo();
++    std::string _photo_id;
++    bool _photo_active = false;
++    bool _photo_ok = false;
++    std::atomic<bool> _photo_running{false};
 +
 +    std::unique_ptr<WebSocket> _socket;
 +    std::string _origin;
@@ -833,6 +950,7 @@ new file mode 100644
 +    bool _motion_failed = false;
 +};
 diff --git a/firmware/main/apps/app_launcher/app_launcher.cpp b/firmware/main/apps/app_launcher/app_launcher.cpp
+index e1e3d20..59ad864 100644
 --- a/firmware/main/apps/app_launcher/app_launcher.cpp
 +++ b/firmware/main/apps/app_launcher/app_launcher.cpp
 @@ -8,6 +8,8 @@
@@ -874,6 +992,7 @@ diff --git a/firmware/main/apps/app_launcher/app_launcher.cpp b/firmware/main/ap
  
      GetStackChan().update();
 diff --git a/firmware/main/apps/app_launcher/app_launcher.h b/firmware/main/apps/app_launcher/app_launcher.h
+index c62cca7..5c808bb 100644
 --- a/firmware/main/apps/app_launcher/app_launcher.h
 +++ b/firmware/main/apps/app_launcher/app_launcher.h
 @@ -25,6 +25,7 @@ private:
@@ -885,6 +1004,7 @@ diff --git a/firmware/main/apps/app_launcher/app_launcher.h b/firmware/main/apps
      void create_launcher_view();
      void screensaver_update();
 diff --git a/firmware/main/apps/apps.h b/firmware/main/apps/apps.h
+index 77cc9b7..1f866a2 100644
 --- a/firmware/main/apps/apps.h
 +++ b/firmware/main/apps/apps.h
 @@ -7,6 +7,7 @@
@@ -896,6 +1016,7 @@ diff --git a/firmware/main/apps/apps.h b/firmware/main/apps/apps.h
  #include "app_espnow_ctrl/app_espnow_ctrl.h"
  #include "app_app_center/app_app_center.h"
 diff --git a/firmware/main/hal/board/cores3_audio_codec.cc b/firmware/main/hal/board/cores3_audio_codec.cc
+index 2bfc451..edc26b0 100644
 --- a/firmware/main/hal/board/cores3_audio_codec.cc
 +++ b/firmware/main/hal/board/cores3_audio_codec.cc
 @@ -239,8 +239,15 @@ int CoreS3AudioCodec::Read(int16_t* dest, int samples) {
@@ -917,6 +1038,7 @@ diff --git a/firmware/main/hal/board/cores3_audio_codec.cc b/firmware/main/hal/b
 +    return samples > 0 && Write(data, samples) == samples;
 +}
 diff --git a/firmware/main/hal/board/cores3_audio_codec.h b/firmware/main/hal/board/cores3_audio_codec.h
+index 4b034b4..1963b52 100644
 --- a/firmware/main/hal/board/cores3_audio_codec.h
 +++ b/firmware/main/hal/board/cores3_audio_codec.h
 @@ -32,6 +32,7 @@ public:
@@ -928,6 +1050,7 @@ diff --git a/firmware/main/hal/board/cores3_audio_codec.h b/firmware/main/hal/bo
  
  #endif // _BOX_AUDIO_CODEC_H
 diff --git a/firmware/main/hal/board/stackchan.cc b/firmware/main/hal/board/stackchan.cc
+index 88963ff..c8b8da3 100644
 --- a/firmware/main/hal/board/stackchan.cc
 +++ b/firmware/main/hal/board/stackchan.cc
 @@ -169,6 +169,42 @@ public:
@@ -1055,7 +1178,68 @@ diff --git a/firmware/main/hal/board/stackchan.cc b/firmware/main/hal/board/stac
          return true;
      }
  
+diff --git a/firmware/main/hal/board/stackchan_camera.cc b/firmware/main/hal/board/stackchan_camera.cc
+index 5ae1912..f538428 100644
+--- a/firmware/main/hal/board/stackchan_camera.cc
++++ b/firmware/main/hal/board/stackchan_camera.cc
+@@ -393,6 +393,16 @@ void StackChanCamera::SetExplainUrl(const std::string& url, const std::string& t
+ }
+ 
+ bool StackChanCamera::Capture()
++{
++    return CaptureFrame(true);
++}
++
++bool StackChanCamera::CaptureForBody()
++{
++    return CaptureFrame(false);
++}
++
++bool StackChanCamera::CaptureFrame(bool preview)
+ {
+     if (encoder_thread_.joinable()) {
+         encoder_thread_.join();
+@@ -403,7 +413,7 @@ bool StackChanCamera::Capture()
+     }
+ 
+     // Play shutter sfx
+-    hal_bridge::app_play_sound(OGG_CAMERA_SHUTTER);
++    if (preview) hal_bridge::app_play_sound(OGG_CAMERA_SHUTTER);
+ 
+     for (int i = 0; i < 3; i++) {
+         struct v4l2_buffer buf = {};
+@@ -740,6 +750,8 @@ bool StackChanCamera::Capture()
+         }
+     }
+ 
++    if (!preview) return frame_.data != nullptr;
++
+     // 显示预览图片
+     auto display = dynamic_cast<LvglDisplay*>(Board::GetInstance().GetDisplay());
+     if (display != nullptr) {
+diff --git a/firmware/main/hal/board/stackchan_camera.h b/firmware/main/hal/board/stackchan_camera.h
+index 1f80c1f..d6e4d89 100644
+--- a/firmware/main/hal/board/stackchan_camera.h
++++ b/firmware/main/hal/board/stackchan_camera.h
+@@ -50,6 +50,7 @@ public:
+ 
+     virtual void SetExplainUrl(const std::string& url, const std::string& token);
+     virtual bool Capture() override;
++    bool CaptureForBody();
+     bool StreamCaptures();
+ 
+     // 翻转控制函数
+@@ -77,6 +78,8 @@ public:
+     {
+         return frame_.format;
+     }
++private:
++    bool CaptureFrame(bool preview);
+ };
+ 
+ #endif  // ndef CONFIG_IDF_TARGET_ESP32
 diff --git a/firmware/main/main.cpp b/firmware/main/main.cpp
+index 3f11ed6..7521d11 100644
 --- a/firmware/main/main.cpp
 +++ b/firmware/main/main.cpp
 @@ -9,6 +9,8 @@
@@ -1108,6 +1292,7 @@ diff --git a/firmware/main/main.cpp b/firmware/main/main.cpp
              }
          }
 diff --git a/firmware/main/stackchan/animation/animation.h b/firmware/main/stackchan/animation/animation.h
+index 7b45d42..ef21464 100644
 --- a/firmware/main/stackchan/animation/animation.h
 +++ b/firmware/main/stackchan/animation/animation.h
 @@ -20,7 +20,7 @@ struct FeatureKeyframe {
@@ -1120,6 +1305,7 @@ diff --git a/firmware/main/stackchan/animation/animation.h b/firmware/main/stack
      FeatureKeyframe(int x = 0, int y = 0, int rotation = 0, int weight = 0)
          : position(x, y), rotation(rotation), weight(weight)
 diff --git a/firmware/main/stackchan/modifiers/breath.h b/firmware/main/stackchan/modifiers/breath.h
+index 84e3c8c..4c5646e 100644
 --- a/firmware/main/stackchan/modifiers/breath.h
 +++ b/firmware/main/stackchan/modifiers/breath.h
 @@ -38,6 +38,14 @@ public:
@@ -1138,6 +1324,7 @@ diff --git a/firmware/main/stackchan/modifiers/breath.h b/firmware/main/stackcha
  
          // 销毁逻辑
 diff --git a/firmware/main/stackchan/modifiers/head_pet.h b/firmware/main/stackchan/modifiers/head_pet.h
+index 7548767..1bfcff3 100644
 --- a/firmware/main/stackchan/modifiers/head_pet.h
 +++ b/firmware/main/stackchan/modifiers/head_pet.h
 @@ -9,6 +9,7 @@
@@ -1265,6 +1452,7 @@ diff --git a/firmware/main/stackchan/modifiers/head_pet.h b/firmware/main/stackc
      // 状态机相关
      bool _in_happy_state     = false;
 diff --git a/firmware/main/stackchan/modifiers/idle_expression.h b/firmware/main/stackchan/modifiers/idle_expression.h
+index 91395e8..86e2c9b 100644
 --- a/firmware/main/stackchan/modifiers/idle_expression.h
 +++ b/firmware/main/stackchan/modifiers/idle_expression.h
 @@ -18,10 +18,11 @@ namespace stackchan {
@@ -1282,6 +1470,7 @@ diff --git a/firmware/main/stackchan/modifiers/idle_expression.h b/firmware/main
  
      void _update(Modifiable& stackchan) override
 diff --git a/firmware/main/stackchan/modifiers/idle_motion.h b/firmware/main/stackchan/modifiers/idle_motion.h
+index e756fa6..153a145 100644
 --- a/firmware/main/stackchan/modifiers/idle_motion.h
 +++ b/firmware/main/stackchan/modifiers/idle_motion.h
 @@ -19,10 +19,11 @@ namespace stackchan {
@@ -1299,6 +1488,7 @@ diff --git a/firmware/main/stackchan/modifiers/idle_motion.h b/firmware/main/sta
  
      void pause()
 diff --git a/firmware/main/stackchan/modifiers/speaking.h b/firmware/main/stackchan/modifiers/speaking.h
+index 08c4545..e350174 100644
 --- a/firmware/main/stackchan/modifiers/speaking.h
 +++ b/firmware/main/stackchan/modifiers/speaking.h
 @@ -8,6 +8,7 @@
@@ -1394,9 +1584,10 @@ diff --git a/firmware/main/stackchan/modifiers/speaking.h b/firmware/main/stackc
  
 diff --git a/firmware/patches/esp_ssl.cc b/firmware/patches/esp_ssl.cc
 new file mode 100644
+index 0000000..8354807
 --- /dev/null
 +++ b/firmware/patches/esp_ssl.cc
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,206 @@
 +/*
 + * SPDX-License-Identifier: Apache-2.0
 + *
@@ -1449,8 +1640,10 @@ new file mode 100644
 +        return false;
 +    }
 +
-+    // Resolve once and try each IPv4 address. Keep the original hostname
-+    // as common_name for both SNI and certificate checks.
++    // esp-tls connects only to the first addrinfo result. Some mobile/ISP
++    // routes cannot reach one Cloudflare anycast address while another A
++    // record works, so resolve once and try every IPv4 address. Keep the
++    // original hostname as common_name for both SNI and certificate checks.
 +    std::vector<std::string> endpoints;
 +    addrinfo hints = {};
 +    hints.ai_family = AF_INET;
@@ -1603,6 +1796,7 @@ new file mode 100644
 +}
 diff --git a/firmware/sdkconfig.defaults.local.example b/firmware/sdkconfig.defaults.local.example
 new file mode 100644
+index 0000000..b0408b8
 --- /dev/null
 +++ b/firmware/sdkconfig.defaults.local.example
 @@ -0,0 +1,5 @@
@@ -1611,15 +1805,3 @@ new file mode 100644
 +CONFIG_STACKCHAN_BODY_SERVER_URL="https://body.example.com"
 +CONFIG_STACKCHAN_BODY_DEVICE_TOKEN="replace-with-long-random-device-token"
 +CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
-diff --git a/firmware/main/idf_component.yml b/firmware/main/idf_component.yml
---- a/firmware/main/idf_component.yml
-+++ b/firmware/main/idf_component.yml
-@@ -23,7 +23,7 @@
-   78/esp-wifi-connect: ~3.1.1
-   espressif/esp_audio_effects: ~1.2.1
-   espressif/esp_audio_codec: ~2.4.1
--  78/esp-ml307: ~3.6.4
-+  78/esp-ml307: ==3.6.4
-   78/uart-eth-modem:
-     version: ~0.3.3
-     rules:
