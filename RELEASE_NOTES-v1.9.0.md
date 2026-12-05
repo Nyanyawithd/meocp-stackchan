@@ -1,10 +1,5 @@
 # StackChan Body v1.9.0 — release notes
 
-Paste the matching section into the GitHub release. Both halves describe the same
-release; the English half comes first.
-
----
-
 ## English
 
 **StackChan Body v1.9.0 — aquarium mode.** Unofficial community patch by
