@@ -1,14 +1,18 @@
-# Local inputs and build output are never part of the source release.
+# Local inputs and build output are never part of this source release.
 local_denylist.txt
+local_denylist*.txt
 sdkconfig
 sdkconfig.old
 sdkconfig.defaults.local
 .env
 .env.*
 build/
+managed_components/
 __pycache__/
 *.pyc
 *.bin
 *.elf
 *.map
+*.zip
+*.log
 *:Zone.Identifier

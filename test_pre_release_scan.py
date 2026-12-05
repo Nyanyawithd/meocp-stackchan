@@ -156,6 +156,29 @@ class ReleaseScanTests(unittest.TestCase):
                 archive.writestr('firmware.bin', 'sample')
             self.assertEqual(self.run_scan([str(path)])[0], 1)
 
+    def test_image_asset_is_warning_not_blocker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'shot.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'\0' * 64)
+            code, output = self.run_scan([str(root)])
+            self.assertEqual(code, 0)
+            self.assertIn('image asset included', output)
+
+    def test_image_asset_still_scanned_for_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'shot.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'Bearer ' + b'D' * 48)
+            code, output = self.run_scan([str(root)])
+            self.assertEqual(code, 1)
+            self.assertNotIn('D' * 48, output)
+
+    def test_binary_non_image_still_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'blob.dat').write_bytes(b'\0' * 64)
+            code, output = self.run_scan([str(root)])
+            self.assertEqual(code, 1)
+
     def test_clean_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, 'sample.zip')

@@ -1,33 +1,63 @@
 {
-  "release_revision": "v1.7.0",
+  "release_revision": "v1.9.0",
+  "release_date": "2026-12-05",
+  "package_kind": "source patch only; no firmware image, credentials or backend service",
+  "license": {
+    "package": "GPL-3.0",
+    "package_license_file": "LICENSE",
+    "reason": "aquarium mode is a derivative work of GPL-3.0 HoloCubic aquarium code; MIT and Apache-2.0 parts are compatible and keep their notices",
+    "component_licenses": {
+      "body_changes_docs_tools": "MIT (Copyright (c) 2026 Nyanyawithd), retained as an additional permission",
+      "upstream_stackchan_firmware": "MIT (Copyright (c) 2026 M5Stack Technology CO LTD)",
+      "firmware/patches/esp_ssl.cc": "Apache-2.0",
+      "aquarium": "GPL-3.0",
+      "xiaozhi-esp32 (fetched at build time)": "MIT"
+    }
+  },
   "patch": {
-    "file": "stackchan-body-v1.7.0.patch",
-    "sha256": "4f1f787f3456d75dbb17e3643b1948d1b2e8ab0825bf85dffa7fb919cdf2e67d",
+    "file": "stackchan-body-v1.9.0.patch",
+    "sha256": "2bf17986ee529b25d3497852af840c15d4207f460b25ef6a4a97af66975cd513",
+    "files_changed": 49,
+    "insertions": 3214,
+    "deletions": 75,
+    "hunks": 80
+  },
+  "previous_release": {
+    "revision": "v1.7.0",
+    "patch_file": "stackchan-body-v1.7.0.patch",
     "files_changed": 25,
     "insertions": 1305,
-    "deletions": 57
+    "deletions": 57,
+    "delta_measured_against": "both patches applied to the same pinned commit; see CHANGELOG.md"
   },
   "stackchan": {
     "repository": "https://github.com/m5stack/StackChan",
     "commit": "1b5765599fba8aaad1811d9a79358ccc7051f5f3",
+    "firmware_line": "v1.6.0",
     "license_path": "firmware/LICENSE",
+    "license_sha256": "69de21aa5e3dea7723e781bc773a701db5afce066421c7518db2092d743e4a3e",
+    "repository_root_license_file": false,
     "patch_apply_check": "passed",
-    "patch_reverse_check": "passed"
+    "patch_reverse_check": "passed",
+    "applied_tree_matches_prepared_tree": true
   },
   "esp_ml307": {
     "repository": "https://github.com/78/esp-ml307",
     "version": "3.6.4",
     "version_pin": "==3.6.4",
     "version_pin_where": "firmware/main/idf_component.yml (set by this patch)",
-    "baseline_tree_pin": "~3.6.4",
+    "upstream_constraint": "~3.6.4",
     "commit": "7bc2fd6d7a892f5536697677894e050ff0349a74",
     "source_path": "src/esp/esp_ssl.cc",
     "source_sha256": "d37ffe4b1dca5cdaba5059c44c606d93972adc5ed0f1d1e5610fbdf4e7b2e700",
+    "source_lines": 149,
     "license_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
     "notice_at_baseline": false,
     "vendored_path": "firmware/patches/esp_ssl.cc",
     "vendored_lines": 206,
-    "vendored_sha256": "28ff229c75cff5b8e0352e693f27ec117b7772c4ca4a3e614fb965aaaef2865d",
+    "vendored_sha256": "852e373e9a853457e9dbcd32d2f00a1d532f5c1536237cb39e6e698b849a760b",
+    "attribution_header_present": true,
+    "logs_hostname_or_address": false,
     "license_verified": true
   },
   "xiaozhi": {
@@ -36,5 +66,52 @@
     "license_sha256": "0a5a839033bfe18fe75d32b50d9d028912cf876f69ef59c2791aeb2971335d05",
     "license_verified": true
   },
-  "verification_note": "Upstream and license SHA-256 values were recomputed from fresh clones of the pinned commits during v1.7.0 packaging rather than carried over from v1.6.0."
+  "aquarium": {
+    "paths_in_patch": "firmware/main/apps/app_body/aquarium/",
+    "files": 17,
+    "cpp_lines": 891,
+    "license": "GPL-3.0",
+    "license_in_patch_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+    "notice_in_patch_sha256": "e99e569806b0592bd4b85ec68913e56c2abda488bcaa426e480136b05224d515",
+    "upstream_repository": "https://github.com/clocteck/holocubic-apps",
+    "upstream_app_path": "CyberAquarium/package",
+    "upstream_license_file": "CyberAquarium/package/LICENSE",
+    "upstream_license_verified": "GNU GPL v3",
+    "upstream_root_license_file": false,
+    "upstream_package_version_observed": "1.1.3",
+    "version_claimed_in_patch_notice": "1.1.3 (pinned commit cc12f5a1)",
+    "version_mismatch_open": false,
+    "upstream_further_credits": [
+      "POWER-PILL/ASCII-Aquarium v2.39",
+      "asciiquarium (GPL-2.0-or-later, Copyright (C) 2003 Kirk Baucom)",
+      "orange-sy/holocubic-s3-flash (GPL-3.0)",
+      "Aquarium_Espresso (MIT, Copyright (c) 2026 mochimochi-man)"
+    ],
+    "ships_upstream_bitmaps_or_fonts": false,
+    "provenance_notes": "LICENSES/cyber-aquarium-provenance.md",
+    "upstream_pinned_commit": "cc12f5a1ac65d57f37928f24513390ef678dffbd",
+    "upstream_pinned_path": "CyberAquarium/package",
+    "upstream_license_blob_sha": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7",
+    "c6_board_hardware_details_present": false
+  },
+  "documentation_images": {
+    "docs/images/mcp-tools-and-limits.png": "83313aadef13f1c154d89dfb458579736cec3047de7d347a54b353ba9c4837df",
+    "docs/images/aquarium-mode-changes.png": "aa18f31ee8f6a8a61b4ea58c9e6efe65effe19e031df2dfb3f7fe3c1bc93d1ae",
+    "metadata_chunks": "none (IHDR, sRGB, gAMA, pHYs, IDAT, IEND only)",
+    "contains_credentials_or_hosts": false
+  },
+  "desensitisation": [
+    "no firmware image, patched build output or configuration is packaged (source patch only)",
+    "DNS block that logged every resolved IPv4 address removed from app_body.cpp",
+    "TLS connection logs no longer print hostname or resolved endpoint",
+    "audio attempt logs no longer print the origin host",
+    "Apache-2.0 SPDX, attribution and modification header restored on firmware/patches/esp_ssl.cc",
+    "78/esp-ml307 re-pinned to ==3.6.4 as required by the vendored transport",
+    "Wi-Fi credential log and raw BLE config JSON dump kept out of the release",
+    "aquarium/NOTICE.md rewritten: handover wording, an unverifiable private version string, another unrelated board's panel/pin/clock details and its private burn-in record removed; upstream reference now pinned to clocteck/holocubic-apps CyberAquarium/package at cc12f5a1 (package 1.1.3)",
+    "porting comments in aquarium/config.h and aquarium/renderer.cpp no longer name that other board",
+    "Kconfig help for CONFIG_STACKCHAN_BODY_DEVICE_TOKEN no longer names a third-party phone app",
+    "no IP address, server domain, token, MAC, UUID, absolute path or account handle in the patch"
+  ],
+  "verification_note": "Upstream and license SHA-256 values were recomputed from fresh clones or raw upstream files during v1.9.0 packaging; the esp-ml307 3.6.4 baseline, the StackChan firmware LICENSE and the xiaozhi-esp32 v2.2.4 LICENSE all match the v1.7.0 records. ESP-IDF compilation and hardware behaviour were not tested for this revision."
 }

@@ -31,6 +31,8 @@ RULES = [
 RULES = [(re.compile(p, re.I), label, block) for p, label, block in RULES]
 FORBIDDEN = re.compile(r'\.(?:bin|elf|map|hex|a|o|pyc)$|^(?:sdkconfig(?:\.old|\.defaults\.local)?|local_denylist\.txt|\.env(?:\..*)?)$', re.I)
 ARCHIVE = re.compile(r'\.(?:zip|tar|tar\.gz|tgz|gz)$', re.I)
+# Documentation screenshots are intentional assets, not build output.
+ASSET = re.compile(r'\.(?:png|jpe?g|webp|gif)$', re.I)
 
 
 class Scanner:
@@ -80,7 +82,10 @@ class Scanner:
     def payload(self, data, name):
         if ARCHIVE.search(name) or data.startswith((b'PK\x03\x04', b'\x1f\x8b')) or data[257:262] == b'ustar':
             self.emit('nested archive: scan separately; not accepted in source package', name)
-        self.data(data, name)
+        asset = bool(ASSET.search(name))
+        if asset:
+            self.emit('image asset included (review metadata/EXIF)', name, False)
+        self.data(data, name, asset)
 
     def archive(self, path):
         seen = set()
@@ -126,14 +131,17 @@ class Scanner:
         if path.is_symlink() or not path.is_file():
             raise ValueError('missing or non-regular file')
         location = location or path.name
-        if not binary and (ARCHIVE.search(path.name) or zipfile.is_zipfile(path)):
+        asset = bool(ASSET.search(path.name))
+        if not binary and not asset and (ARCHIVE.search(path.name) or zipfile.is_zipfile(path)):
             self.archive(path)
             return
         if path.stat().st_size > MAX_FILE:
             raise ValueError('file size limit')
         if not binary:
             self.member(location, path.stat().st_size)
-        self.data(path.read_bytes(), location, binary)
+        if asset:
+            self.emit('image asset included (review metadata/EXIF)', location, False)
+        self.data(path.read_bytes(), location, binary or asset)
 
     def target(self, path):
         if path.is_symlink():

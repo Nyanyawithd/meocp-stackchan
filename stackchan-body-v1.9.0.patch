@@ -1,0 +1,3987 @@
+diff --git a/firmware/.gitignore b/firmware/.gitignore
+index 5c0083c..cef82bc 100644
+--- a/firmware/.gitignore
++++ b/firmware/.gitignore
+@@ -63,5 +63,6 @@ obj/
+ 
+ sdkconfig
+ sdkconfig.old
++sdkconfig.defaults.local
+ 
+ xiaozhi-esp32/
+diff --git a/firmware/CMakeLists.txt b/firmware/CMakeLists.txt
+index 1733075..4e01741 100644
+--- a/firmware/CMakeLists.txt
++++ b/firmware/CMakeLists.txt
+@@ -21,3 +21,14 @@ endif()
+ 
+ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+ project(stack-chan)
++
++# esp-ml307's ESP TLS transport only tries the first DNS result. Install the
++# small Body-mode override after Component Manager has populated the managed
++# component so builds can fall back across IPv4 addresses while retaining SNI.
++set(STACKCHAN_BODY_ESP_SSL
++    "${CMAKE_CURRENT_SOURCE_DIR}/managed_components/78__esp-ml307/src/esp/esp_ssl.cc")
++if(EXISTS "${STACKCHAN_BODY_ESP_SSL}")
++    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/patches/esp_ssl.cc"
++                   "${STACKCHAN_BODY_ESP_SSL}" COPYONLY)
++    message(STATUS "StackChan: installed Body TLS endpoint fallback")
++endif()
+diff --git a/firmware/fetch_repos.py b/firmware/fetch_repos.py
+index 17cc96f..cc9f0ed 100644
+--- a/firmware/fetch_repos.py
++++ b/firmware/fetch_repos.py
+@@ -22,7 +22,8 @@ def clone_or_update_repo(
+             check=True,
+         )
+ 
+-    # 应用 patch
++    # Apply the pinned compatibility patch. Git on Windows may check out CRLF
++    # source files while this patch was generated with LF context.
+     if patch_path:
+         patch_full_path = (
+             patch_path
+@@ -30,14 +31,17 @@ def clone_or_update_repo(
+             else os.path.join(os.getcwd(), patch_path)
+         )
+         # 使用 git apply --check 先检测补丁是否能应用，避免报错
+-        check_result = subprocess.run(
+-            ["git", "-C", path, "apply", "--check", patch_full_path]
+-        )
++        apply_cmd = ["git", "-C", path, "apply", "--ignore-space-change"]
++        check_result = subprocess.run(apply_cmd + ["--check", patch_full_path])
+         if check_result.returncode == 0:
+-            subprocess.run(["git", "-C", path, "apply", patch_full_path], check=True)
++            subprocess.run(apply_cmd + [patch_full_path], check=True)
+             print(f"Applied patch {patch_path} to {path}")
++        elif subprocess.run(
++            apply_cmd + ["--reverse", "--check", patch_full_path]
++        ).returncode == 0:
++            print(f"Patch {patch_path} is already applied to {path}")
+         else:
+-            print(f"Patch {patch_path} cannot be applied cleanly to {path}, skipped.")
++            raise RuntimeError(f"Patch {patch_path} cannot be applied to {path}")
+ 
+ 
+ def fetch_dependencies():
+@@ -58,4 +62,4 @@ def fetch_dependencies():
+ 
+ 
+ if __name__ == "__main__":
+-    fetch_dependencies()
+\ No newline at end of file
++    fetch_dependencies()
+diff --git a/firmware/main/CMakeLists.txt b/firmware/main/CMakeLists.txt
+index 22cfebb..b1b0547 100644
+--- a/firmware/main/CMakeLists.txt
++++ b/firmware/main/CMakeLists.txt
+@@ -297,6 +297,9 @@ idf_component_register(SRCS ${SOURCES}
+                         esp_pm
+                         esp_psram
+                         esp_netif
++                        esp_http_client
++                        esp-tls
++                        mbedtls
+                         esp_driver_gpio
+                         esp_driver_uart
+                         esp_driver_spi
+diff --git a/firmware/main/Kconfig.projbuild b/firmware/main/Kconfig.projbuild
+index 89592a0..fe29822 100644
+--- a/firmware/main/Kconfig.projbuild
++++ b/firmware/main/Kconfig.projbuild
+@@ -11,6 +11,32 @@ config STACKCHAN_SERVER_URL
+ 
+ endmenu
+ 
++menu "StackChan Body"
++
++config STACKCHAN_BODY_SERVER_URL
++    string "Body server HTTPS origin"
++    default ""
++    help
++        Public HTTPS origin without a trailing slash. Body mode derives WSS /device/ws
++        and HTTPS /audio paths from this origin.
++
++config STACKCHAN_BODY_AUDIO_URL
++    string "Body server alternate audio HTTPS origin"
++    default ""
++    help
++        Optional alternate HTTPS origin for audio downloads. Body mode first uses
++        the main server origin, then tries this origin after a timeout or incomplete
++        response.
++
++config STACKCHAN_BODY_DEVICE_TOKEN
++    string "Body device bearer token"
++    default ""
++    help
++        Set only in the git-ignored sdkconfig.defaults.local or menuconfig.
++        Use a distinct random value, never shared with other services or devices.
++
++endmenu
++
+ menu "Xiaozhi Assistant"
+ 
+ config OTA_URL
+diff --git a/firmware/main/apps/app_body/app_body.cpp b/firmware/main/apps/app_body/app_body.cpp
+new file mode 100644
+index 0000000..7e6607c
+--- /dev/null
++++ b/firmware/main/apps/app_body/app_body.cpp
+@@ -0,0 +1,932 @@
++#include "app_body.h"
++#include <ArduinoJson.hpp>
++#include <assets/assets.h>
++#include <apps/common/common.h>
++#include <board.h>
++#include <audio/audio_codec.h>
++#include <hal/board/cores3_audio_codec.h>
++#include <hal/board/stackchan_camera.h>
++#include <esp_crt_bundle.h>
++#include <esp_http_client.h>
++#include <esp_heap_caps.h>
++#include <lwip/inet.h>
++#include <lwip/netdb.h>
++#include <hal/hal.h>
++#include <mooncake_log.h>
++#include <sdkconfig.h>
++#include <settings.h>
++#include <stackchan/stackchan.h>
++#include <stackchan/modifiers/speaking.h>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstring>
++#include <ctime>
++#include <vector>
++
++using namespace stackchan;
++
++namespace {
++constexpr size_t kMaxPcmBytes = 2'880'000;
++constexpr uint32_t kTickMs = 20;
++constexpr int kAudioIoTimeoutMs = 10'000;
++constexpr uint32_t kPrimaryAudioBudgetMs = 40'000;
++constexpr uint32_t kAlternateAudioBudgetMs = 12'000;
++constexpr const char* kTag = "AppBody";
++
++bool valid_job_id(const std::string& id)
++{
++    if (id.size() != 24) return false;
++    return std::all_of(id.begin(), id.end(), [](unsigned char c) {
++        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
++    });
++}
++
++avatar::Emotion emotion_for(const std::string& name)
++{
++    if (name == "happy") return avatar::Emotion::Happy;
++    if (name == "angry") return avatar::Emotion::Angry;
++    if (name == "sad") return avatar::Emotion::Sad;
++    if (name == "doubt") return avatar::Emotion::Doubt;
++    if (name == "sleepy") return avatar::Emotion::Sleepy;
++    return avatar::Emotion::Neutral;
++}
++
++bool valid_expression(const std::string& name)
++{
++    return name == "neutral" || name == "happy" || name == "angry" ||
++           name == "sad" || name == "doubt" || name == "sleepy";
++}
++
++void reset_avatar_surface(avatar::Avatar& avatar)
++{
++    avatar.clearDecorators();
++    avatar.leftEye().setPosition({0, 0});
++    avatar.rightEye().setPosition({0, 0});
++    avatar.mouth().setPosition({0, 0});
++    avatar.leftEye().setSize(0);
++    avatar.rightEye().setSize(0);
++    avatar.mouth().setRotation(0);
++    avatar.mouth().setWeight(0);
++}
++
++} // namespace
++
++AppBody::AppBody()
++{
++    setAppInfo().name = "BODY";
++    static auto icon = assets::get_image("icon_sentinel.bin");
++    setAppInfo().icon = (void*)&icon;
++    static uint32_t theme_color = 0x81DBBD;
++    setAppInfo().userData = &theme_color;
++}
++
++void AppBody::onCreate() {}
++
++void AppBody::onOpen()
++{
++    {
++        Settings settings("aquarium", false);
++        const auto saved = settings.GetString("config", "");
++        if (!saved.empty()) aquarium_settings(saved);
++    }
++    _origin = CONFIG_STACKCHAN_BODY_SERVER_URL;
++    while (!_origin.empty() && _origin.back() == '/') _origin.pop_back();
++    if (_origin.rfind("https://", 0) != 0 ||
++        std::string(CONFIG_STACKCHAN_BODY_DEVICE_TOKEN).empty()) {
++        mclog::tagError(kTag, "Body HTTPS origin or device token is not configured");
++        close();
++        return;
++    }
++    _audio_origins.clear();
++    _audio_origins.push_back(_origin);
++    std::string audio_origin = CONFIG_STACKCHAN_BODY_AUDIO_URL;
++    while (!audio_origin.empty() && audio_origin.back() == '/') audio_origin.pop_back();
++    if (!audio_origin.empty()) {
++        if (audio_origin.rfind("https://", 0) != 0) {
++            mclog::tagWarn(kTag, "Ignoring invalid Body audio origin");
++        } else if (audio_origin != _origin) {
++            _audio_origins.push_back(std::move(audio_origin));
++        }
++    }
++    _ws_url = "wss://" + _origin.substr(8) + "/device/ws";
++
++    // startNetwork() waits until a saved network connects.  When none of the
++    // saved networks is nearby, WifiBoard switches to its configuration AP
++    // after the station timeout.  Keep an explicit status page on screen
++    // during that blocking phase; otherwise closing the launcher leaves a
++    // completely black display even though the robot is still running.
++    lv_obj_t* network_panel = nullptr;
++    lv_obj_t* network_label = nullptr;
++    {
++        LvglLockGuard lock;
++        network_panel = lv_obj_create(lv_screen_active());
++        lv_obj_remove_style_all(network_panel);
++        lv_obj_set_size(network_panel, 320, 240);
++        lv_obj_center(network_panel);
++        lv_obj_set_style_bg_opa(network_panel, LV_OPA_COVER, 0);
++        lv_obj_set_style_bg_color(network_panel, lv_color_hex(0xEDF4FF), 0);
++
++        network_label = lv_label_create(network_panel);
++        lv_obj_set_width(network_label, 286);
++        lv_label_set_long_mode(network_label, LV_LABEL_LONG_WRAP);
++        lv_obj_set_style_text_align(network_label, LV_TEXT_ALIGN_CENTER, 0);
++        lv_obj_set_style_text_color(network_label, lv_color_hex(0x26206A), 0);
++        lv_obj_set_style_text_font(network_label, &lv_font_montserrat_16, 0);
++        lv_label_set_text(network_label,
++                          "Looking for saved Wi-Fi...\n\n"
++                          "If no saved network is nearby,\n"
++                          "setup mode starts in about 60 seconds.");
++        lv_obj_center(network_label);
++    }
++    GetHAL().startNetwork([network_label](std::string_view message) {
++        if (!network_label || message.empty()) return;
++        LvglLockGuard lock;
++        lv_label_set_text(network_label, std::string(message).c_str());
++    });
++    {
++        LvglLockGuard lock;
++        if (network_panel) lv_obj_delete(network_panel);
++    }
++    // Hostname resolution is left to the Wi-Fi network's own DNS. Resolved
++    // addresses are not logged.
++    {
++        LvglLockGuard lock;
++        GetStackChan().clearModifiers();
++        auto avatar = std::make_unique<avatar::DefaultAvatar>();
++        avatar->init(lv_screen_active());
++        avatar->setEmotion(avatar::Emotion::Neutral);
++        GetStackChan().attachAvatar(std::move(avatar));
++        // Keep the Body locally expressive even when no MCP call is active.
++        // These are the official StackChan modifiers, so all motion still goes
++        // through the configured servo limits.
++        GetStackChan().addModifier(std::make_unique<BreathModifier>());
++        GetStackChan().addModifier(std::make_unique<BlinkModifier>());
++        GetStackChan().addModifier(std::make_unique<HeadPetModifier>(2500, [this](HeadPetGesture gesture) {
++            if (!_aquarium_touch_enabled.load()) return false;
++            if (gesture == HeadPetGesture::Press) _touch_feed_pending.store(true);
++            return true;
++        }));
++        apply_idle_mode("calm");
++        view::create_home_indicator([this]() { close(); }, 0x81DBBD, 0x173D34);
++        view::create_status_bar(0x81DBBD, 0x173D34);
++    }
++    {
++        LvglLockGuard lock;
++        _mode_button = lv_button_create(lv_screen_active());
++        lv_obj_set_size(_mode_button, 74, 32);
++        lv_obj_align(_mode_button, LV_ALIGN_TOP_RIGHT, -2, 2);
++        auto* label = lv_label_create(_mode_button);
++        lv_label_set_text(label, "Fish");
++        lv_obj_center(label);
++        lv_obj_add_event_cb(_mode_button, [](lv_event_t* event) {
++            static_cast<AppBody*>(lv_event_get_user_data(event))->_toggle_mode = true;
++        }, LV_EVENT_CLICKED, this);
++    }
++    connect();
++}
++
++void AppBody::connect()
++{
++    _last_connect_attempt = GetHAL().millis();
++    _connected = false;
++    _socket.reset();
++    auto network = Board::GetInstance().GetNetwork();
++    _socket = network->CreateWebSocket(1);
++    if (!_socket) return;
++    std::string auth = std::string("Bearer ") + CONFIG_STACKCHAN_BODY_DEVICE_TOKEN;
++    _socket->SetHeader("Authorization", auth.c_str());
++    _socket->OnConnected([this]() { _connected = true; });
++    _socket->OnDisconnected([this]() { _connected = false; });
++    _socket->OnData([this](const char* data, size_t len, bool binary) {
++        if (binary || len == 0 || len > 2048) return;
++        std::lock_guard<std::mutex> lock(_inbox_mutex);
++        if (_inbox.size() < 4) _inbox.emplace(data, len);
++    });
++    if (!_socket->Connect(_ws_url.c_str())) {
++        mclog::tagWarn(kTag, "Body server connection failed");
++    }
++}
++
++void AppBody::onRunning()
++{
++    if (_photo_active && !_photo_running) {
++        {
++            LvglLockGuard lock;
++            GetStackChan().motion().setModifyLock(false);
++            if (GetStackChan().hasAvatar()) GetStackChan().avatar().setModifyLock(false);
++        }
++        if (!_photo_ok) send_event("photo_failed", _photo_id);
++        _photo_active = false;
++        _photo_id.clear();
++    }
++    if (!_connected && _job_active) {
++        _audio_stop = true;
++        _stop_requested = true;
++        LvglLockGuard lock;
++        GetStackChan().motion().stop();
++    }
++    if (!_connected && !_audio_running && GetHAL().millis() - _last_connect_attempt >= 5000) {
++        connect();
++    }
++    if (GetHAL().millis() - _last_tick < kTickMs) return;
++    _last_tick = GetHAL().millis();
++
++    std::queue<std::string> inbox;
++    {
++        std::lock_guard<std::mutex> lock(_inbox_mutex);
++        std::swap(inbox, _inbox);
++    }
++    while (!inbox.empty()) {
++        handle_message(inbox.front());
++        inbox.pop();
++    }
++
++    const bool touch_feed = _touch_feed_pending.exchange(false);
++    if (_aquarium && touch_feed) {
++        const bool fed = _aquarium_scene.feed(GetHAL().millis());
++        mclog::tagInfo(kTag, "Aquarium touch feed: {}", fed ? "completed" : "cooldown");
++    }
++    if (_toggle_mode) {
++        _toggle_mode = false;
++        if (!_job_active && !_audio_running && !_photo_active) switch_mode();
++    }
++    if (_aquarium) {
++        LvglLockGuard lock;
++        _aquarium_scene.frame(0.02f);
++        lv_obj_invalidate(_tank_image);
++        GetStackChan().motion().update();
++        return;
++    }
++
++    if (_job_active && _audio_started && !_motion_started && !_stop_requested) {
++        {
++            LvglLockGuard lock;
++            start_motion();
++            // Preserve the energy-driven mouth already supplied by PCM playback.
++            // The official speaking modifier only adds a small head movement after
++            // the requested gesture settles, so longer replies stay visually alive.
++            if (_has_audio && _speaking_motion_modifier < 0) {
++                _speaking_motion_modifier = GetStackChan().addModifier(
++                    std::make_unique<SpeakingModifier>(0, 180, false, false, 35));
++            }
++        }
++        send_event("started", _job_id);
++    }
++
++    bool motion_done;
++    {
++        LvglLockGuard lock;
++        if (_job_active && _motion_started && !_stop_requested && !_motion_failed) update_motion();
++        if (_motion_done && _speaking_motion_modifier >= 0) {
++            auto* speaking_motion =
++                static_cast<SpeakingModifier*>(GetStackChan().getModifier(_speaking_motion_modifier));
++            if (speaking_motion) speaking_motion->setMotionEnabled(true);
++        }
++        if (GetStackChan().hasAvatar()) {
++            GetStackChan().avatar().mouth().setWeight(_mouth_weight);
++        }
++        GetStackChan().update();
++        view::update_home_indicator();
++        motion_done = _motion_done;
++    }
++
++    if (_job_active && _audio_done && !_audio_running) {
++        const int result = _audio_result;
++        if (_motion_failed) finish("failed", "motion_timeout");
++        else if (_stop_requested || result == -2) finish("stopped");
++        else if (result < 0) finish("failed", "audio_failed");
++        else if (motion_done) finish("completed");
++    }
++}
++
++void AppBody::handle_message(const std::string& message)
++{
++    ArduinoJson::JsonDocument doc;
++    if (ArduinoJson::deserializeJson(doc, message)) return;
++    const std::string type = doc["type"].as<std::string>();
++    if (type == "aquarium_settings") { aquarium_settings(message); return; }
++    if (type == "get_mode" || type == "hello") { report_mode(); return; }
++    if (type == "aquarium_feed") {
++        const auto id = doc["job_id"].as<std::string>();
++        const bool ok = _aquarium && _aquarium_scene.feed(GetHAL().millis());
++        send_event(ok ? "completed" : "failed", id,
++                   ok ? nullptr : (_aquarium ? "feed_cooldown" : "mode_conflict"));
++        return;
++    }
++    if (_aquarium && (type == "perform" || type == "take_photo" || type == "idle_mode")) {
++        send_event(type == "take_photo" ? "photo_failed" : "failed",
++                   doc["job_id"].as<std::string>(), "aquarium_mode_active");
++        report_mode();
++        return;
++    }
++    if (type == "take_photo") {
++        handle_photo(doc["job_id"].as<std::string>(), doc["expires_at"].as<int64_t>());
++    } else if (type == "perform") {
++        handle_perform(message);
++    } else if (type == "stop") {
++        const std::string job_id = doc["job_id"].as<std::string>();
++        if (!_job_active || job_id != _job_id) return;
++        _stop_requested = true;
++        _audio_stop = true;
++        if (!_audio_running) {
++            _audio_result = -2;
++            _audio_done = true;
++        }
++        LvglLockGuard lock;
++        GetStackChan().motion().stop();
++    } else if (type == "idle_mode") {
++        const std::string mode = doc["mode"].as<std::string>();
++        if (mode == "quiet" || mode == "calm" || mode == "lively") {
++            LvglLockGuard lock;
++            apply_idle_mode(mode);
++        }
++    }
++}
++
++void AppBody::apply_idle_mode(const std::string& mode)
++{
++    if (_idle_motion_modifier >= 0) {
++        GetStackChan().removeModifier(_idle_motion_modifier);
++        _idle_motion_modifier = -1;
++    }
++    if (_idle_expression_modifier >= 0) {
++        GetStackChan().removeModifier(_idle_expression_modifier);
++        _idle_expression_modifier = -1;
++    }
++
++    _idle_mode = mode;
++    if (mode == "calm") {
++        _idle_motion_modifier = GetStackChan().addModifier(
++            std::make_unique<IdleMotionModifier>(35'000, 75'000, 15'000));
++        _idle_expression_modifier = GetStackChan().addModifier(
++            std::make_unique<IdleExpressionModifier>(12'000, 25'000, 8'000));
++    } else if (mode == "lively") {
++        _idle_motion_modifier = GetStackChan().addModifier(
++            std::make_unique<IdleMotionModifier>(12'000, 25'000, 5'000));
++        _idle_expression_modifier = GetStackChan().addModifier(
++            std::make_unique<IdleExpressionModifier>(5'000, 12'000, 3'000));
++    }
++}
++
++void AppBody::handle_perform(const std::string& message)
++{
++    ArduinoJson::JsonDocument doc;
++    if (ArduinoJson::deserializeJson(doc, message)) return;
++    const std::string job_id = doc["job_id"].as<std::string>();
++    if (!valid_job_id(job_id)) return;
++    if (_job_active || _audio_running || _photo_active) {
++        send_event("failed", job_id, "busy");
++        return;
++    }
++    const std::string preset = doc["preset"].as<std::string>();
++    std::string expression = doc["expression"].isNull() ? "" : doc["expression"].as<std::string>();
++    const float intensity = doc["intensity"].as<float>();
++    const time_t now = time(nullptr);
++    const int64_t expires_at = doc["expires_at"].as<int64_t>();
++    if (!std::isfinite(intensity) || intensity < 0 || intensity > 1 ||
++        (now > 1700000000 && expires_at < now) ||
++        (!expression.empty() && !valid_expression(expression))) {
++        send_event("failed", job_id, "invalid_command");
++        return;
++    }
++    if (preset != "neutral" && preset != "agree" && preset != "disagree" &&
++        preset != "curious" && preset != "cheerful" && preset != "comfort") {
++        send_event("failed", job_id, "unsupported_preset");
++        return;
++    }
++    if (expression.empty()) {
++        expression = (preset == "agree" || preset == "cheerful") ? "happy" :
++                     (preset == "disagree" || preset == "curious") ? "doubt" : "neutral";
++    }
++
++    std::string audio_path;
++    size_t audio_bytes = 0;
++    if (!doc["audio"].isNull()) {
++        if (!doc["audio"].is<ArduinoJson::JsonObject>()) {
++            send_event("failed", job_id, "invalid_audio");
++            return;
++        }
++        audio_path = doc["audio"]["path"].as<std::string>();
++        audio_bytes = doc["audio"]["bytes"].as<size_t>();
++        if (audio_path.rfind("/audio/", 0) != 0 || audio_path.size() > 512 ||
++            audio_path.find("..") != std::string::npos ||
++            doc["audio"]["encoding"].as<std::string>() != "pcm_s16le" ||
++            doc["audio"]["sample_rate"].as<int>() != 24000 ||
++            doc["audio"]["channels"].as<int>() != 1 ||
++            audio_bytes == 0 || audio_bytes > kMaxPcmBytes || audio_bytes % 2) {
++            send_event("failed", job_id, "invalid_audio");
++            return;
++        }
++    }
++
++    _job_id = job_id;
++    _expression = expression;
++    _job_active = true;
++    _motion_started = false;
++    _motion_done = false;
++    _stop_requested = false;
++    _motion_failed = false;
++    _audio_started = false;
++    _audio_done = false;
++    _audio_stop = false;
++    _audio_result = 0;
++    _mouth_weight = 0;
++    _has_audio = !audio_path.empty();
++    {
++        LvglLockGuard lock;
++        // Take over cleanly from a possibly in-flight idle gesture. Without
++        // stopping that spring first, the first remote command after boot can
++        // inherit the idle trajectory and take too long to settle.
++        GetStackChan().motion().stop();
++        GetStackChan().motion().setModifyLock(true);
++        if (GetStackChan().hasAvatar()) {
++            auto& avatar = GetStackChan().avatar();
++            avatar.setModifyLock(true);
++            // Keep modifiers installed for the lifetime of the app. Repeatedly
++            // destroying HeadPetModifier races its sensor callback. The lock
++            // pauses it while this synchronous reset removes stale overlays.
++            reset_avatar_surface(avatar);
++        }
++    }
++    make_steps(preset, intensity);
++    send_event("ack", _job_id);
++
++    if (audio_path.empty()) {
++        _audio_started = true;
++        _audio_done = true;
++        _audio_result = 1;
++    } else if (!start_audio(audio_path, audio_bytes)) {
++        finish("failed", "audio_task_failed");
++    }
++}
++
++void AppBody::make_steps(const std::string& preset, float intensity)
++{
++    _steps.clear();
++    const int yaw = 100 + static_cast<int>(280 * intensity);
++    const int pitch = 90 + static_cast<int>(220 * intensity);
++    const MotionStep home{0, 30, 260, 250};
++
++    // If a client chooses an emotion but leaves the preset at neutral, infer a
++    // matching short gesture. Plain neutral speech remains motion-free.
++    std::string effective_preset = preset;
++    if (preset == "neutral") {
++        if (_expression == "happy") effective_preset = "cheerful";
++        else if (_expression == "doubt") effective_preset = "curious";
++        else if (_expression == "sad" || _expression == "sleepy") effective_preset = "comfort";
++        else if (_expression == "angry") effective_preset = "disagree";
++    }
++
++    if (effective_preset == "agree") {
++        // Two crisp nods. Keeping yaw centered makes this read differently
++        // from every other preset even when the face is only briefly seen.
++        _steps = {{0, pitch, 420, 220}, {0, 20, 440, 160},
++                  {0, pitch, 420, 220}, {0, 20, 440, 160}, home};
++    } else if (effective_preset == "comfort") {
++        // Slow, small movements: lean to one side, nod gently, then settle.
++        _steps = {{-yaw / 3, pitch / 2, 210, 550},
++                  {yaw / 3, pitch, 220, 550},
++                  {0, pitch / 2, 210, 450}, home};
++    } else if (effective_preset == "disagree") {
++        // Three clear side-to-side beats followed by a short half beat.
++        _steps = {{yaw, 30, 480, 220}, {-yaw, 30, 520, 260},
++                  {yaw, 30, 520, 260}, {-yaw / 2, 30, 420, 200}, home};
++    } else if (effective_preset == "curious") {
++        // Look, hold, then lean a little farther before checking the other side.
++        _steps = {{yaw, pitch, 210, 900},
++                  {yaw / 2, pitch + 80, 190, 700},
++                  {-yaw / 3, pitch / 2, 210, 550}, home};
++    } else if (effective_preset == "cheerful") {
++        _steps = {{-yaw, pitch, 420, 230}, {yaw, pitch / 2, 440, 230},
++                  {-yaw / 2, pitch + 50, 400, 230}, {yaw / 2, pitch, 400, 230}, home};
++    } else {
++        _steps = {home};
++    }
++}
++
++void AppBody::start_motion()
++{
++    _motion_started = true;
++    _step_index = 0;
++    auto& avatar = GetStackChan().avatar();
++    avatar.setEmotion(emotion_for(_expression));
++    auto& step = _steps.front();
++    GetStackChan().motion().moveWithSpeed(step.yaw, step.pitch, step.speed);
++    _step_deadline = GetHAL().millis() + step.hold_ms;
++    _motion_wait_deadline = GetHAL().millis() + 8000;
++}
++
++void AppBody::update_motion()
++{
++    if (_motion_done || GetHAL().millis() < _step_deadline) return;
++    if (_step_index + 1 < _steps.size()) {
++        const auto& step = _steps[++_step_index];
++        GetStackChan().motion().moveWithSpeed(step.yaw, step.pitch, step.speed);
++        _step_deadline = GetHAL().millis() + step.hold_ms;
++        _motion_wait_deadline = GetHAL().millis() + 8000;
++    } else if (!GetStackChan().motion().isMoving()) {
++        _motion_done = true;
++    } else if (GetHAL().millis() > _motion_wait_deadline) {
++        _motion_failed = true;
++        _audio_stop = true;
++        _audio_result = -1;
++        _audio_done = true;
++    }
++}
++
++void AppBody::finish(const char* event, const char* error)
++{
++    {
++        LvglLockGuard lock;
++        if (_speaking_motion_modifier >= 0) {
++            GetStackChan().removeModifier(_speaking_motion_modifier);
++            _speaking_motion_modifier = -1;
++        }
++        GetStackChan().motion().stop();
++        if (GetStackChan().hasAvatar()) {
++            auto& avatar = GetStackChan().avatar();
++            reset_avatar_surface(avatar);
++            avatar.setEmotion(avatar::Emotion::Neutral);
++            avatar.setModifyLock(false);
++        }
++        GetStackChan().motion().setModifyLock(false);
++    }
++    send_event(event, _job_id, error);
++    _job_active = false;
++    _has_audio = false;
++    _job_id.clear();
++    _steps.clear();
++    _mouth_weight = 0;
++}
++
++void AppBody::send_event(const char* event, const std::string& job_id, const char* error)
++{
++    if (!_socket || !_connected) return;
++    ArduinoJson::JsonDocument doc;
++    doc["type"] = event;
++    doc["job_id"] = job_id;
++    if (error) doc["error"] = error;
++    std::string payload;
++    ArduinoJson::serializeJson(doc, payload);
++    _socket->Send(payload);
++}
++
++bool AppBody::start_audio(const std::string& path, size_t expected_bytes)
++{
++    _audio_path = path;
++    _expected_audio_bytes = expected_bytes;
++    _audio_running = true;
++    if (xTaskCreate(audio_entry, "body_audio", 12288, this, 4, nullptr) != pdPASS) {
++        _audio_running = false;
++        return false;
++    }
++    return true;
++}
++
++void AppBody::audio_entry(void* context)
++{
++    auto* self = static_cast<AppBody*>(context);
++    self->run_audio();
++    self->_audio_running = false;
++    vTaskDelete(nullptr);
++}
++
++void AppBody::run_audio()
++{
++    // Keep one PSRAM buffer and the cumulative byte count across retries. The
++    // server supports open-ended Range requests, so a stalled WAN connection
++    // can continue instead of downloading the entire PCM file again.
++    auto* audio = static_cast<uint8_t*>(
++        heap_caps_malloc(_expected_audio_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++    if (!audio) {
++        _audio_result = -1;
++        _audio_done = true;
++        return;
++    }
++    size_t received = 0;
++
++    for (size_t origin_index = 0; origin_index < _audio_origins.size(); ++origin_index) {
++        if (_audio_stop || _audio_result == 1) break;
++
++        const auto& origin = _audio_origins[origin_index];
++        const uint32_t origin_budget =
++            origin_index == 0 ? kPrimaryAudioBudgetMs : kAlternateAudioBudgetMs;
++        const std::string host = origin.substr(8);
++        std::vector<std::string> endpoints;
++        addrinfo hints = {};
++        hints.ai_family = AF_INET;
++        hints.ai_socktype = SOCK_STREAM;
++        addrinfo* result = nullptr;
++        if (getaddrinfo(host.c_str(), nullptr, &hints, &result) == 0) {
++            for (auto* item = result; item != nullptr; item = item->ai_next) {
++                if (item->ai_family != AF_INET) continue;
++                char address[INET_ADDRSTRLEN] = {};
++                const auto* socket_address = reinterpret_cast<const sockaddr_in*>(item->ai_addr);
++                if (inet_ntop(AF_INET, &socket_address->sin_addr, address, sizeof(address)) &&
++                    std::find(endpoints.begin(), endpoints.end(), address) == endpoints.end()) {
++                    endpoints.emplace_back(address);
++                }
++            }
++            freeaddrinfo(result);
++        }
++        if (endpoints.empty()) endpoints.push_back(host);
++        // A failed TLS handshake or partial body is often transient on the direct
++        // device path. Give the primary origin a second resumable attempt. The
++        // alternate origin already has multiple resolved addresses and is not
++        // duplicated.
++        if (origin_index == 0) {
++            const auto first_pass = endpoints;
++            endpoints.insert(endpoints.end(), first_pass.begin(), first_pass.end());
++        }
++
++        for (const auto& endpoint : endpoints) {
++            if (_audio_stop || _audio_result == 1) break;
++            const uint32_t attempt_started = GetHAL().millis();
++            mclog::tagInfo(kTag, "Trying audio attempt from byte {}", received);
++            esp_http_client_config_t config = {};
++            config.host = endpoint.c_str();
++            config.port = 443;
++            config.path = _audio_path.c_str();
++            config.transport_type = HTTP_TRANSPORT_OVER_SSL;
++            config.common_name = host.c_str();
++            config.crt_bundle_attach = esp_crt_bundle_attach;
++            config.timeout_ms = kAudioIoTimeoutMs;
++            config.buffer_size = 8192;
++            esp_http_client_handle_t client = esp_http_client_init(&config);
++            if (!client) continue;
++            // Route by the original hostname even though the socket is opened
++            // against one selected IPv4 address.
++            esp_http_client_set_header(client, "Host", host.c_str());
++            std::string range;
++            if (received > 0) {
++                range = "bytes=" + std::to_string(received) + "-";
++                esp_http_client_set_header(client, "Range", range.c_str());
++            }
++
++            bool opened = false;
++            if (esp_http_client_open(client, 0) == ESP_OK) {
++                opened = true;
++                const int64_t length = esp_http_client_fetch_headers(client);
++                const int status = esp_http_client_get_status_code(client);
++                size_t remaining = _expected_audio_bytes - received;
++                bool response_ok =
++                    ((received == 0 && status == 200) || (received > 0 && status == 206)) &&
++                    (length < 0 || static_cast<size_t>(length) == remaining);
++                // Preserve compatibility with an origin that ignores Range: accept
++                // its complete 200 response and restart the local byte count.
++                if (received > 0 && status == 200 &&
++                    (length < 0 || static_cast<size_t>(length) == _expected_audio_bytes)) {
++                    received = 0;
++                    remaining = _expected_audio_bytes;
++                    response_ok = true;
++                }
++                if (response_ok) {
++                    while (!_audio_stop && received < _expected_audio_bytes &&
++                           GetHAL().millis() - attempt_started < origin_budget) {
++                        const int n = esp_http_client_read(
++                            client, reinterpret_cast<char*>(audio + received),
++                            std::min<size_t>(8192, _expected_audio_bytes - received));
++                        if (n <= 0) break;
++                        received += static_cast<size_t>(n);
++                    }
++                }
++            }
++            if (opened) esp_http_client_close(client);
++            esp_http_client_cleanup(client);
++            if (received == _expected_audio_bytes && !_audio_stop) {
++                bool playback_ok = true;
++                auto* codec = static_cast<CoreS3AudioCodec*>(Board::GetInstance().GetAudioCodec());
++                if (codec) {
++                    codec->Start();
++                    codec->EnableOutput(true);
++                    _audio_started = true;
++                    for (size_t offset = 0; !_audio_stop && offset < received; offset += 2048) {
++                        const size_t bytes = std::min<size_t>(2048, received - offset);
++                        auto* samples = reinterpret_cast<int16_t*>(audio + offset);
++                        const size_t sample_count = bytes / 2;
++                        if (!codec->OutputPcm(samples, sample_count)) {
++                            playback_ok = false;
++                            break;
++                        }
++                        int64_t energy = 0;
++                        for (size_t i = 0; i < sample_count; ++i) {
++                            energy += std::abs(static_cast<int>(samples[i]));
++                        }
++                        const int mean = static_cast<int>(energy / sample_count);
++                        _mouth_weight = std::min(85, std::max(0, mean / 90));
++                    }
++                    if (!_audio_stop && playback_ok) {
++                        vTaskDelay(pdMS_TO_TICKS(200));
++                        _audio_result = 1;
++                    }
++                    codec->EnableOutput(false);
++                }
++            } else if (!_audio_stop) {
++                mclog::tagWarn(kTag, "Audio attempt ended after {} of {} bytes", received,
++                               _expected_audio_bytes);
++            }
++        }
++    }
++    heap_caps_free(audio);
++    if (_audio_stop) _audio_result = -2;
++    else if (_audio_result != 1) _audio_result = -1;
++    _mouth_weight = 0;
++    _audio_done = true;
++}
++
++void AppBody::onClose()
++{
++    while (_photo_running) vTaskDelay(pdMS_TO_TICKS(20));
++    _photo_active = false;
++    _audio_stop = true;
++    while (_audio_running) vTaskDelay(pdMS_TO_TICKS(20));
++    _aquarium_touch_enabled.store(false);
++    _touch_feed_pending.store(false);
++    _socket.reset();
++    _connected = false;
++    LvglLockGuard lock;
++    if (_tank) lv_obj_delete(_tank);
++    if (_mode_button) lv_obj_delete(_mode_button);
++    _tank = _tank_image = _mode_button = nullptr;
++    _aquarium = false;
++    GetStackChan().motion().stop();
++    GetStackChan().motion().setModifyLock(false);
++    GetStackChan().clearModifiers();
++    GetStackChan().resetAvatar();
++    _job_active = false;
++    _has_audio = false;
++    _speaking_motion_modifier = -1;
++    _idle_motion_modifier = -1;
++    _idle_expression_modifier = -1;
++}
++
++void AppBody::handle_photo(const std::string& id, int64_t expires_at)
++{
++    if (!valid_job_id(id)) return;
++    const time_t now = time(nullptr);
++    if (_job_active || _audio_running || _photo_active ||
++        (now > 1700000000 && expires_at < now)) {
++        send_event("photo_failed", id);
++        return;
++    }
++    {
++        LvglLockGuard lock;
++        GetStackChan().motion().stop();
++        GetStackChan().motion().setModifyLock(true);
++        if (GetStackChan().hasAvatar()) GetStackChan().avatar().setModifyLock(true);
++    }
++    _photo_id = id;
++    _photo_active = true;
++    _photo_ok = false;
++    _photo_running = true;
++    if (xTaskCreate(photo_entry, "body_photo", 16384, this, 3, nullptr) != pdPASS) {
++        _photo_running = false;
++    }
++}
++
++void AppBody::photo_entry(void* context)
++{
++    auto* self = static_cast<AppBody*>(context);
++    self->_photo_ok = self->run_photo();
++    self->_photo_running = false;
++    vTaskDelete(nullptr);
++}
++
++bool AppBody::run_photo()
++{
++    vTaskDelay(pdMS_TO_TICKS(350));
++    auto* camera = static_cast<StackChanCamera*>(Board::GetInstance().GetCamera());
++    if (!camera || !camera->CaptureForBody()) return false;
++    constexpr size_t max_jpeg = 524288;
++    auto* data = static_cast<uint8_t*>(heap_caps_malloc(max_jpeg, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++    if (!data) return false;
++    struct Output { uint8_t* data; size_t size; bool overflow; } output{data, 0, false};
++    const bool encoded = image_to_jpeg_cb(
++        const_cast<uint8_t*>(camera->GetFrameData()), camera->GetFrameSize(),
++        camera->GetFrameWidth(), camera->GetFrameHeight(), camera->GetFrameFormat(), 75,
++        [](void* arg, size_t index, const void* chunk, size_t len) -> size_t {
++            auto* out = static_cast<Output*>(arg);
++            if (index > 524288 || len > 524288 - index) { out->overflow = true; return 0; }
++            if (len) memcpy(out->data + index, chunk, len);
++            out->size = std::max(out->size, index + len);
++            return len;
++        }, &output);
++    bool ok = false;
++    if (encoded && !output.overflow && output.size > 0) {
++        const std::string url = _origin + "/device/photo/" + _photo_id;
++        esp_http_client_config_t config = {};
++        config.url = url.c_str();
++        config.crt_bundle_attach = esp_crt_bundle_attach;
++        config.timeout_ms = 12000;
++        config.disable_auto_redirect = true;
++        auto client = esp_http_client_init(&config);
++        if (client) {
++            const std::string auth = std::string("Bearer ") + CONFIG_STACKCHAN_BODY_DEVICE_TOKEN;
++            esp_http_client_set_method(client, HTTP_METHOD_POST);
++            esp_http_client_set_header(client, "Authorization", auth.c_str());
++            esp_http_client_set_header(client, "Content-Type", "image/jpeg");
++            esp_http_client_set_post_field(client, reinterpret_cast<const char*>(data), output.size);
++            ok = esp_http_client_perform(client) == ESP_OK && esp_http_client_get_status_code(client) == 204;
++            esp_http_client_cleanup(client);
++        }
++    }
++    heap_caps_free(data);
++    mclog::tagInfo(kTag, "Photo upload {} ({} bytes)", ok ? "completed" : "failed", output.size);
++    return ok;
++}
++
++void AppBody::report_mode()
++{
++    if (!_connected || !_socket) return;
++    ArduinoJson::JsonDocument doc;
++    doc["type"] = "mode_state";
++    doc["mode"] = _aquarium ? "aquarium" : "body";
++    auto cfg = doc["aquarium"].to<ArduinoJson::JsonObject>();
++    cfg["count"] = _aquarium_scene.fishCount;
++    cfg["size"] = _aquarium_scene.fishSize;
++    cfg["background"] = _aquarium_scene.background;
++    cfg["bubbles"] = _aquarium_scene.enabledBubbles;
++    auto colors = cfg["colors"].to<ArduinoJson::JsonArray>();
++    for (auto color : _aquarium_scene.colors) colors.add(color);
++    std::string output;
++    ArduinoJson::serializeJson(doc, output);
++    _socket->Send(output);
++}
++
++void AppBody::switch_mode()
++{
++    {
++        LvglLockGuard lock;
++        auto& robot = GetStackChan();
++        if (!_aquarium) {
++            robot.motion().stop();
++            robot.motion().setModifyLock(true);
++            robot.avatar().setModifyLock(true);
++            _aquarium_scene.begin();
++            _aquarium_scene.frame(0.02f);
++            _tank = lv_obj_create(lv_screen_active());
++            lv_obj_remove_style_all(_tank);
++            lv_obj_set_size(_tank, 320, 240);
++            lv_obj_set_style_bg_color(_tank, lv_color_hex(_aquarium_scene.background), 0);
++            lv_obj_set_style_bg_opa(_tank, LV_OPA_COVER, 0);
++            _tank_descriptor = {};
++            _tank_descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
++            _tank_descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
++            _tank_descriptor.header.w = 240;
++            _tank_descriptor.header.h = 240;
++            _tank_descriptor.header.stride = 480;
++            _tank_descriptor.data_size = 240 * 240 * 2;
++            _tank_descriptor.data = reinterpret_cast<const uint8_t*>(_aquarium_scene.frame(0.02f));
++            _tank_image = lv_image_create(_tank);
++            lv_image_set_src(_tank_image, &_tank_descriptor);
++            lv_obj_center(_tank_image);
++            _aquarium = true;
++        } else {
++            lv_obj_delete(_tank);
++            _tank = _tank_image = nullptr;
++            robot.motion().setModifyLock(false);
++            robot.avatar().setModifyLock(false);
++            _aquarium = false;
++        }
++        _touch_feed_pending.store(false);
++        _aquarium_touch_enabled.store(_aquarium);
++        lv_label_set_text(lv_obj_get_child(_mode_button, 0), _aquarium ? "Robot" : "Fish");
++        lv_obj_move_foreground(_mode_button);
++    }
++    report_mode();
++}
++
++void AppBody::aquarium_settings(const std::string& message)
++{
++    ArduinoJson::JsonDocument doc;
++    if (ArduinoJson::deserializeJson(doc, message)) return;
++    const auto id = doc["job_id"].as<std::string>();
++    auto cfg = doc["settings"];
++    const bool valid = cfg["count"].is<int>() && cfg["count"].as<int>() >= 1 && cfg["count"].as<int>() <= 3
++        && cfg["size"].is<float>() && std::isfinite(cfg["size"].as<float>())
++        && cfg["size"].as<float>() >= 0.6f && cfg["size"].as<float>() <= 1.4f
++        && cfg["background"].is<uint32_t>() && cfg["background"].as<uint32_t>() <= 0xFFFFFF
++        && cfg["bubbles"].is<bool>() && cfg["colors"].is<ArduinoJson::JsonArray>() && cfg["colors"].size() == 3;
++    bool colors_valid = valid;
++    const auto color_array = cfg["colors"].as<ArduinoJson::JsonArray>();
++    if (valid) for (auto color : color_array)
++        if (!color.is<uint32_t>() || color.as<uint32_t>() > 0xFFFFFF) colors_valid = false;
++    if (!colors_valid) { if (!id.empty()) send_event("failed", id, "invalid_settings"); return; }
++    _aquarium_scene.fishCount = cfg["count"].as<int>();
++    _aquarium_scene.fishSize = cfg["size"].as<float>();
++    _aquarium_scene.background = cfg["background"].as<uint32_t>();
++    _aquarium_scene.enabledBubbles = cfg["bubbles"].as<bool>();
++    for (int i = 0; i < 3; ++i) _aquarium_scene.colors[i] = cfg["colors"][i].as<uint32_t>();
++    if (_aquarium) { LvglLockGuard lock; _aquarium_scene.apply();
++        lv_obj_set_style_bg_color(_tank, lv_color_hex(_aquarium_scene.background), 0); }
++    if (!id.empty()) {
++        doc.remove("job_id");
++        std::string saved;
++        ArduinoJson::serializeJson(doc, saved);
++        Settings settings("aquarium", true);
++        settings.SetString("config", saved);
++        report_mode();
++        send_event("completed", id);
++    }
++}
+diff --git a/firmware/main/apps/app_body/app_body.h b/firmware/main/apps/app_body/app_body.h
+new file mode 100644
+index 0000000..906af04
+--- /dev/null
++++ b/firmware/main/apps/app_body/app_body.h
+@@ -0,0 +1,98 @@
++/* StackChan Body mode: remote expression, bounded motion, and speech playback. */
++#pragma once
++
++#include <mooncake.h>
++#include <lvgl.h>
++#include "aquarium/aquarium_scene.h"
++#include <web_socket.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <atomic>
++#include <memory>
++#include <mutex>
++#include <queue>
++#include <string>
++#include <vector>
++
++class AppBody : public mooncake::AppAbility {
++public:
++    AppBody();
++    void onCreate() override;
++    void onOpen() override;
++    void onRunning() override;
++    void onClose() override;
++
++private:
++    AquariumScene _aquarium_scene;
++    bool _aquarium = false;
++    std::atomic<bool> _aquarium_touch_enabled{false};
++    std::atomic<bool> _touch_feed_pending{false};
++    bool _toggle_mode = false;
++    lv_obj_t* _tank = nullptr;
++    lv_obj_t* _tank_image = nullptr;
++    lv_obj_t* _mode_button = nullptr;
++    lv_image_dsc_t _tank_descriptor{};
++    void switch_mode();
++    void report_mode();
++    void aquarium_settings(const std::string& message);
++    struct MotionStep {
++        int yaw;
++        int pitch;
++        int speed;
++        uint32_t hold_ms;
++    };
++
++    void connect();
++    void handle_message(const std::string& message);
++    void handle_perform(const std::string& message);
++    void apply_idle_mode(const std::string& mode);
++    void make_steps(const std::string& preset, float intensity);
++    void start_motion();
++    void update_motion();
++    void finish(const char* event, const char* error = nullptr);
++    void send_event(const char* event, const std::string& job_id, const char* error = nullptr);
++    bool start_audio(const std::string& path, size_t expected_bytes);
++    void run_audio();
++    static void audio_entry(void* context);
++    void handle_photo(const std::string& id, int64_t expires_at);
++    static void photo_entry(void* context);
++    bool run_photo();
++    std::string _photo_id;
++    bool _photo_active = false;
++    bool _photo_ok = false;
++    std::atomic<bool> _photo_running{false};
++
++    std::unique_ptr<WebSocket> _socket;
++    std::string _origin;
++    std::string _ws_url;
++    std::string _job_id;
++    std::string _audio_path;
++    std::vector<std::string> _audio_origins;
++    std::string _expression;
++    std::string _idle_mode{"calm"};
++    std::mutex _inbox_mutex;
++    std::queue<std::string> _inbox;
++    std::vector<MotionStep> _steps;
++    size_t _expected_audio_bytes = 0;
++    size_t _step_index = 0;
++    uint32_t _step_deadline = 0;
++    uint32_t _motion_wait_deadline = 0;
++    uint32_t _last_connect_attempt = 0;
++    uint32_t _last_tick = 0;
++    std::atomic<bool> _connected{false};
++    std::atomic<bool> _audio_running{false};
++    std::atomic<bool> _audio_started{false};
++    std::atomic<bool> _audio_done{false};
++    std::atomic<bool> _audio_stop{false};
++    std::atomic<int> _audio_result{0}; // 1 completed, -1 failed, -2 stopped
++    bool _has_audio{false};
++    int _speaking_motion_modifier{-1};
++    int _idle_motion_modifier{-1};
++    int _idle_expression_modifier{-1};
++    std::atomic<int> _mouth_weight{0};
++    bool _job_active = false;
++    bool _motion_started = false;
++    bool _motion_done = false;
++    bool _stop_requested = false;
++    bool _motion_failed = false;
++};
+diff --git a/firmware/main/apps/app_body/aquarium/LICENSE b/firmware/main/apps/app_body/aquarium/LICENSE
+new file mode 100644
+index 0000000..f288702
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/LICENSE
+@@ -0,0 +1,674 @@
++                    GNU GENERAL PUBLIC LICENSE
++                       Version 3, 29 June 2007
++
++ Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
++ Everyone is permitted to copy and distribute verbatim copies
++ of this license document, but changing it is not allowed.
++
++                            Preamble
++
++  The GNU General Public License is a free, copyleft license for
++software and other kinds of works.
++
++  The licenses for most software and other practical works are designed
++to take away your freedom to share and change the works.  By contrast,
++the GNU General Public License is intended to guarantee your freedom to
++share and change all versions of a program--to make sure it remains free
++software for all its users.  We, the Free Software Foundation, use the
++GNU General Public License for most of our software; it applies also to
++any other work released this way by its authors.  You can apply it to
++your programs, too.
++
++  When we speak of free software, we are referring to freedom, not
++price.  Our General Public Licenses are designed to make sure that you
++have the freedom to distribute copies of free software (and charge for
++them if you wish), that you receive source code or can get it if you
++want it, that you can change the software or use pieces of it in new
++free programs, and that you know you can do these things.
++
++  To protect your rights, we need to prevent others from denying you
++these rights or asking you to surrender the rights.  Therefore, you have
++certain responsibilities if you distribute copies of the software, or if
++you modify it: responsibilities to respect the freedom of others.
++
++  For example, if you distribute copies of such a program, whether
++gratis or for a fee, you must pass on to the recipients the same
++freedoms that you received.  You must make sure that they, too, receive
++or can get the source code.  And you must show them these terms so they
++know their rights.
++
++  Developers that use the GNU GPL protect your rights with two steps:
++(1) assert copyright on the software, and (2) offer you this License
++giving you legal permission to copy, distribute and/or modify it.
++
++  For the developers' and authors' protection, the GPL clearly explains
++that there is no warranty for this free software.  For both users' and
++authors' sake, the GPL requires that modified versions be marked as
++changed, so that their problems will not be attributed erroneously to
++authors of previous versions.
++
++  Some devices are designed to deny users access to install or run
++modified versions of the software inside them, although the manufacturer
++can do so.  This is fundamentally incompatible with the aim of
++protecting users' freedom to change the software.  The systematic
++pattern of such abuse occurs in the area of products for individuals to
++use, which is precisely where it is most unacceptable.  Therefore, we
++have designed this version of the GPL to prohibit the practice for those
++products.  If such problems arise substantially in other domains, we
++stand ready to extend this provision to those domains in future versions
++of the GPL, as needed to protect the freedom of users.
++
++  Finally, every program is threatened constantly by software patents.
++States should not allow patents to restrict development and use of
++software on general-purpose computers, but in those that do, we wish to
++avoid the special danger that patents applied to a free program could
++make it effectively proprietary.  To prevent this, the GPL assures that
++patents cannot be used to render the program non-free.
++
++  The precise terms and conditions for copying, distribution and
++modification follow.
++
++                       TERMS AND CONDITIONS
++
++  0. Definitions.
++
++  "This License" refers to version 3 of the GNU General Public License.
++
++  "Copyright" also means copyright-like laws that apply to other kinds of
++works, such as semiconductor masks.
++
++  "The Program" refers to any copyrightable work licensed under this
++License.  Each licensee is addressed as "you".  "Licensees" and
++"recipients" may be individuals or organizations.
++
++  To "modify" a work means to copy from or adapt all or part of the work
++in a fashion requiring copyright permission, other than the making of an
++exact copy.  The resulting work is called a "modified version" of the
++earlier work or a work "based on" the earlier work.
++
++  A "covered work" means either the unmodified Program or a work based
++on the Program.
++
++  To "propagate" a work means to do anything with it that, without
++permission, would make you directly or secondarily liable for
++infringement under applicable copyright law, except executing it on a
++computer or modifying a private copy.  Propagation includes copying,
++distribution (with or without modification), making available to the
++public, and in some countries other activities as well.
++
++  To "convey" a work means any kind of propagation that enables other
++parties to make or receive copies.  Mere interaction with a user through
++a computer network, with no transfer of a copy, is not conveying.
++
++  An interactive user interface displays "Appropriate Legal Notices"
++to the extent that it includes a convenient and prominently visible
++feature that (1) displays an appropriate copyright notice, and (2)
++tells the user that there is no warranty for the work (except to the
++extent that warranties are provided), that licensees may convey the
++work under this License, and how to view a copy of this License.  If
++the interface presents a list of user commands or options, such as a
++menu, a prominent item in the list meets this criterion.
++
++  1. Source Code.
++
++  The "source code" for a work means the preferred form of the work
++for making modifications to it.  "Object code" means any non-source
++form of a work.
++
++  A "Standard Interface" means an interface that either is an official
++standard defined by a recognized standards body, or, in the case of
++interfaces specified for a particular programming language, one that
++is widely used among developers working in that language.
++
++  The "System Libraries" of an executable work include anything, other
++than the work as a whole, that (a) is included in the normal form of
++packaging a Major Component, but which is not part of that Major
++Component, and (b) serves only to enable use of the work with that
++Major Component, or to implement a Standard Interface for which an
++implementation is available to the public in source code form.  A
++"Major Component", in this context, means a major essential component
++(kernel, window system, and so on) of the specific operating system
++(if any) on which the executable work runs, or a compiler used to
++produce the work, or an object code interpreter used to run it.
++
++  The "Corresponding Source" for a work in object code form means all
++the source code needed to generate, install, and (for an executable
++work) run the object code and to modify the work, including scripts to
++control those activities.  However, it does not include the work's
++System Libraries, or general-purpose tools or generally available free
++programs which are used unmodified in performing those activities but
++which are not part of the work.  For example, Corresponding Source
++includes interface definition files associated with source files for
++the work, and the source code for shared libraries and dynamically
++linked subprograms that the work is specifically designed to require,
++such as by intimate data communication or control flow between those
++subprograms and other parts of the work.
++
++  The Corresponding Source need not include anything that users
++can regenerate automatically from other parts of the Corresponding
++Source.
++
++  The Corresponding Source for a work in source code form is that
++same work.
++
++  2. Basic Permissions.
++
++  All rights granted under this License are granted for the term of
++copyright on the Program, and are irrevocable provided the stated
++conditions are met.  This License explicitly affirms your unlimited
++permission to run the unmodified Program.  The output from running a
++covered work is covered by this License only if the output, given its
++content, constitutes a covered work.  This License acknowledges your
++rights of fair use or other equivalent, as provided by copyright law.
++
++  You may make, run and propagate covered works that you do not
++convey, without conditions so long as your license otherwise remains
++in force.  You may convey covered works to others for the sole purpose
++of having them make modifications exclusively for you, or provide you
++with facilities for running those works, provided that you comply with
++the terms of this License in conveying all material for which you do
++not control copyright.  Those thus making or running the covered works
++for you must do so exclusively on your behalf, under your direction
++and control, on terms that prohibit them from making any copies of
++your copyrighted material outside their relationship with you.
++
++  Conveying under any other circumstances is permitted solely under
++the conditions stated below.  Sublicensing is not allowed; section 10
++makes it unnecessary.
++
++  3. Protecting Users' Legal Rights From Anti-Circumvention Law.
++
++  No covered work shall be deemed part of an effective technological
++measure under any applicable law fulfilling obligations under article
++11 of the WIPO copyright treaty adopted on 20 December 1996, or
++similar laws prohibiting or restricting circumvention of such
++measures.
++
++  When you convey a covered work, you waive any legal power to forbid
++circumvention of technological measures to the extent such circumvention
++is effected by exercising rights under this License with respect to
++the covered work, and you disclaim any intention to limit operation or
++modification of the work as a means of enforcing, against the work's
++users, your or third parties' legal rights to forbid circumvention of
++technological measures.
++
++  4. Conveying Verbatim Copies.
++
++  You may convey verbatim copies of the Program's source code as you
++receive it, in any medium, provided that you conspicuously and
++appropriately publish on each copy an appropriate copyright notice;
++keep intact all notices stating that this License and any
++non-permissive terms added in accord with section 7 apply to the code;
++keep intact all notices of the absence of any warranty; and give all
++recipients a copy of this License along with the Program.
++
++  You may charge any price or no price for each copy that you convey,
++and you may offer support or warranty protection for a fee.
++
++  5. Conveying Modified Source Versions.
++
++  You may convey a work based on the Program, or the modifications to
++produce it from the Program, in the form of source code under the
++terms of section 4, provided that you also meet all of these conditions:
++
++    a) The work must carry prominent notices stating that you modified
++    it, and giving a relevant date.
++
++    b) The work must carry prominent notices stating that it is
++    released under this License and any conditions added under section
++    7.  This requirement modifies the requirement in section 4 to
++    "keep intact all notices".
++
++    c) You must license the entire work, as a whole, under this
++    License to anyone who comes into possession of a copy.  This
++    License will therefore apply, along with any applicable section 7
++    additional terms, to the whole of the work, and all its parts,
++    regardless of how they are packaged.  This License gives no
++    permission to license the work in any other way, but it does not
++    invalidate such permission if you have separately received it.
++
++    d) If the work has interactive user interfaces, each must display
++    Appropriate Legal Notices; however, if the Program has interactive
++    interfaces that do not display Appropriate Legal Notices, your
++    work need not make them do so.
++
++  A compilation of a covered work with other separate and independent
++works, which are not by their nature extensions of the covered work,
++and which are not combined with it such as to form a larger program,
++in or on a volume of a storage or distribution medium, is called an
++"aggregate" if the compilation and its resulting copyright are not
++used to limit the access or legal rights of the compilation's users
++beyond what the individual works permit.  Inclusion of a covered work
++in an aggregate does not cause this License to apply to the other
++parts of the aggregate.
++
++  6. Conveying Non-Source Forms.
++
++  You may convey a covered work in object code form under the terms
++of sections 4 and 5, provided that you also convey the
++machine-readable Corresponding Source under the terms of this License,
++in one of these ways:
++
++    a) Convey the object code in, or embodied in, a physical product
++    (including a physical distribution medium), accompanied by the
++    Corresponding Source fixed on a durable physical medium
++    customarily used for software interchange.
++
++    b) Convey the object code in, or embodied in, a physical product
++    (including a physical distribution medium), accompanied by a
++    written offer, valid for at least three years and valid for as
++    long as you offer spare parts or customer support for that product
++    model, to give anyone who possesses the object code either (1) a
++    copy of the Corresponding Source for all the software in the
++    product that is covered by this License, on a durable physical
++    medium customarily used for software interchange, for a price no
++    more than your reasonable cost of physically performing this
++    conveying of source, or (2) access to copy the
++    Corresponding Source from a network server at no charge.
++
++    c) Convey individual copies of the object code with a copy of the
++    written offer to provide the Corresponding Source.  This
++    alternative is allowed only occasionally and noncommercially, and
++    only if you received the object code with such an offer, in accord
++    with subsection 6b.
++
++    d) Convey the object code by offering access from a designated
++    place (gratis or for a charge), and offer equivalent access to the
++    Corresponding Source in the same way through the same place at no
++    further charge.  You need not require recipients to copy the
++    Corresponding Source along with the object code.  If the place to
++    copy the object code is a network server, the Corresponding Source
++    may be on a different server (operated by you or a third party)
++    that supports equivalent copying facilities, provided you maintain
++    clear directions next to the object code saying where to find the
++    Corresponding Source.  Regardless of what server hosts the
++    Corresponding Source, you remain obligated to ensure that it is
++    available for as long as needed to satisfy these requirements.
++
++    e) Convey the object code using peer-to-peer transmission, provided
++    you inform other peers where the object code and Corresponding
++    Source of the work are being offered to the general public at no
++    charge under subsection 6d.
++
++  A separable portion of the object code, whose source code is excluded
++from the Corresponding Source as a System Library, need not be
++included in conveying the object code work.
++
++  A "User Product" is either (1) a "consumer product", which means any
++tangible personal property which is normally used for personal, family,
++or household purposes, or (2) anything designed or sold for incorporation
++into a dwelling.  In determining whether a product is a consumer product,
++doubtful cases shall be resolved in favor of coverage.  For a particular
++product received by a particular user, "normally used" refers to a
++typical or common use of that class of product, regardless of the status
++of the particular user or of the way in which the particular user
++actually uses, or expects or is expected to use, the product.  A product
++is a consumer product regardless of whether the product has substantial
++commercial, industrial or non-consumer uses, unless such uses represent
++the only significant mode of use of the product.
++
++  "Installation Information" for a User Product means any methods,
++procedures, authorization keys, or other information required to install
++and execute modified versions of a covered work in that User Product from
++a modified version of its Corresponding Source.  The information must
++suffice to ensure that the continued functioning of the modified object
++code is in no case prevented or interfered with solely because
++modification has been made.
++
++  If you convey an object code work under this section in, or with, or
++specifically for use in, a User Product, and the conveying occurs as
++part of a transaction in which the right of possession and use of the
++User Product is transferred to the recipient in perpetuity or for a
++fixed term (regardless of how the transaction is characterized), the
++Corresponding Source conveyed under this section must be accompanied
++by the Installation Information.  But this requirement does not apply
++if neither you nor any third party retains the ability to install
++modified object code on the User Product (for example, the work has
++been installed in ROM).
++
++  The requirement to provide Installation Information does not include a
++requirement to continue to provide support service, warranty, or updates
++for a work that has been modified or installed by the recipient, or for
++the User Product in which it has been modified or installed.  Access to a
++network may be denied when the modification itself materially and
++adversely affects the operation of the network or violates the rules and
++protocols for communication across the network.
++
++  Corresponding Source conveyed, and Installation Information provided,
++in accord with this section must be in a format that is publicly
++documented (and with an implementation available to the public in
++source code form), and must require no special password or key for
++unpacking, reading or copying.
++
++  7. Additional Terms.
++
++  "Additional permissions" are terms that supplement the terms of this
++License by making exceptions from one or more of its conditions.
++Additional permissions that are applicable to the entire Program shall
++be treated as though they were included in this License, to the extent
++that they are valid under applicable law.  If additional permissions
++apply only to part of the Program, that part may be used separately
++under those permissions, but the entire Program remains governed by
++this License without regard to the additional permissions.
++
++  When you convey a copy of a covered work, you may at your option
++remove any additional permissions from that copy, or from any part of
++it.  (Additional permissions may be written to require their own
++removal in certain cases when you modify the work.)  You may place
++additional permissions on material, added by you to a covered work,
++for which you have or can give appropriate copyright permission.
++
++  Notwithstanding any other provision of this License, for material you
++add to a covered work, you may (if authorized by the copyright holders of
++that material) supplement the terms of this License with terms:
++
++    a) Disclaiming warranty or limiting liability differently from the
++    terms of sections 15 and 16 of this License; or
++
++    b) Requiring preservation of specified reasonable legal notices or
++    author attributions in that material or in the Appropriate Legal
++    Notices displayed by works containing it; or
++
++    c) Prohibiting misrepresentation of the origin of that material, or
++    requiring that modified versions of such material be marked in
++    reasonable ways as different from the original version; or
++
++    d) Limiting the use for publicity purposes of names of licensors or
++    authors of the material; or
++
++    e) Declining to grant rights under trademark law for use of some
++    trade names, trademarks, or service marks; or
++
++    f) Requiring indemnification of licensors and authors of that
++    material by anyone who conveys the material (or modified versions of
++    it) with contractual assumptions of liability to the recipient, for
++    any liability that these contractual assumptions directly impose on
++    those licensors and authors.
++
++  All other non-permissive additional terms are considered "further
++restrictions" within the meaning of section 10.  If the Program as you
++received it, or any part of it, contains a notice stating that it is
++governed by this License along with a term that is a further
++restriction, you may remove that term.  If a license document contains
++a further restriction but permits relicensing or conveying under this
++License, you may add to a covered work material governed by the terms
++of that license document, provided that the further restriction does
++not survive such relicensing or conveying.
++
++  If you add terms to a covered work in accord with this section, you
++must place, in the relevant source files, a statement of the
++additional terms that apply to those files, or a notice indicating
++where to find the applicable terms.
++
++  Additional terms, permissive or non-permissive, may be stated in the
++form of a separately written license, or stated as exceptions;
++the above requirements apply either way.
++
++  8. Termination.
++
++  You may not propagate or modify a covered work except as expressly
++provided under this License.  Any attempt otherwise to propagate or
++modify it is void, and will automatically terminate your rights under
++this License (including any patent licenses granted under the third
++paragraph of section 11).
++
++  However, if you cease all violation of this License, then your
++license from a particular copyright holder is reinstated (a)
++provisionally, unless and until the copyright holder explicitly and
++finally terminates your license, and (b) permanently, if the copyright
++holder fails to notify you of the violation by some reasonable means
++prior to 60 days after the cessation.
++
++  Moreover, your license from a particular copyright holder is
++reinstated permanently if the copyright holder notifies you of the
++violation by some reasonable means, this is the first time you have
++received notice of violation of this License (for any work) from that
++copyright holder, and you cure the violation prior to 30 days after
++your receipt of the notice.
++
++  Termination of your rights under this section does not terminate the
++licenses of parties who have received copies or rights from you under
++this License.  If your rights have been terminated and not permanently
++reinstated, you do not qualify to receive new licenses for the same
++material under section 10.
++
++  9. Acceptance Not Required for Having Copies.
++
++  You are not required to accept this License in order to receive or
++run a copy of the Program.  Ancillary propagation of a covered work
++occurring solely as a consequence of using peer-to-peer transmission
++to receive a copy likewise does not require acceptance.  However,
++nothing other than this License grants you permission to propagate or
++modify any covered work.  These actions infringe copyright if you do
++not accept this License.  Therefore, by modifying or propagating a
++covered work, you indicate your acceptance of this License to do so.
++
++  10. Automatic Licensing of Downstream Recipients.
++
++  Each time you convey a covered work, the recipient automatically
++receives a license from the original licensors, to run, modify and
++propagate that work, subject to this License.  You are not responsible
++for enforcing compliance by third parties with this License.
++
++  An "entity transaction" is a transaction transferring control of an
++organization, or substantially all assets of one, or subdividing an
++organization, or merging organizations.  If propagation of a covered
++work results from an entity transaction, each party to that
++transaction who receives a copy of the work also receives whatever
++licenses to the work the party's predecessor in interest had or could
++give under the previous paragraph, plus a right to possession of the
++Corresponding Source of the work from the predecessor in interest, if
++the predecessor has it or can get it with reasonable efforts.
++
++  You may not impose any further restrictions on the exercise of the
++rights granted or affirmed under this License.  For example, you may
++not impose a license fee, royalty, or other charge for exercise of
++rights granted under this License, and you may not initiate litigation
++(including a cross-claim or counterclaim in a lawsuit) alleging that
++any patent claim is infringed by making, using, selling, offering for
++sale, or importing the Program or any portion of it.
++
++  11. Patents.
++
++  A "contributor" is a copyright holder who authorizes use under this
++License of the Program or a work on which the Program is based.  The
++work thus licensed is called the contributor's "contributor version".
++
++  A contributor's "essential patent claims" are all patent claims
++owned or controlled by the contributor, whether already acquired or
++hereafter acquired, that would be infringed by some manner, permitted
++by this License, of making, using, or selling its contributor version,
++but do not include claims that would be infringed only as a
++consequence of further modification of the contributor version.  For
++purposes of this definition, "control" includes the right to grant
++patent sublicenses in a manner consistent with the requirements of
++this License.
++
++  Each contributor grants you a non-exclusive, worldwide, royalty-free
++patent license under the contributor's essential patent claims, to
++make, use, sell, offer for sale, import and otherwise run, modify and
++propagate the contents of its contributor version.
++
++  In the following three paragraphs, a "patent license" is any express
++agreement or commitment, however denominated, not to enforce a patent
++(such as an express permission to practice a patent or covenant not to
++sue for patent infringement).  To "grant" such a patent license to a
++party means to make such an agreement or commitment not to enforce a
++patent against the party.
++
++  If you convey a covered work, knowingly relying on a patent license,
++and the Corresponding Source of the work is not available for anyone
++to copy, free of charge and under the terms of this License, through a
++publicly available network server or other readily accessible means,
++then you must either (1) cause the Corresponding Source to be so
++available, or (2) arrange to deprive yourself of the benefit of the
++patent license for this particular work, or (3) arrange, in a manner
++consistent with the requirements of this License, to extend the patent
++license to downstream recipients.  "Knowingly relying" means you have
++actual knowledge that, but for the patent license, your conveying the
++covered work in a country, or your recipient's use of the covered work
++in a country, would infringe one or more identifiable patents in that
++country that you have reason to believe are valid.
++
++  If, pursuant to or in connection with a single transaction or
++arrangement, you convey, or propagate by procuring conveyance of, a
++covered work, and grant a patent license to some of the parties
++receiving the covered work authorizing them to use, propagate, modify
++or convey a specific copy of the covered work, then the patent license
++you grant is automatically extended to all recipients of the covered
++work and works based on it.
++
++  A patent license is "discriminatory" if it does not include within
++the scope of its coverage, prohibits the exercise of, or is
++conditioned on the non-exercise of one or more of the rights that are
++specifically granted under this License.  You may not convey a covered
++work if you are a party to an arrangement with a third party that is
++in the business of distributing software, under which you make payment
++to the third party based on the extent of your activity of conveying
++the work, and under which the third party grants, to any of the
++parties who would receive the covered work from you, a discriminatory
++patent license (a) in connection with copies of the covered work
++conveyed by you (or copies made from those copies), or (b) primarily
++for and in connection with specific products or compilations that
++contain the covered work, unless you entered into that arrangement,
++or that patent license was granted, prior to 28 March 2007.
++
++  Nothing in this License shall be construed as excluding or limiting
++any implied license or other defenses to infringement that may
++otherwise be available to you under applicable patent law.
++
++  12. No Surrender of Others' Freedom.
++
++  If conditions are imposed on you (whether by court order, agreement or
++otherwise) that contradict the conditions of this License, they do not
++excuse you from the conditions of this License.  If you cannot convey a
++covered work so as to satisfy simultaneously your obligations under this
++License and any other pertinent obligations, then as a consequence you may
++not convey it at all.  For example, if you agree to terms that obligate you
++to collect a royalty for further conveying from those to whom you convey
++the Program, the only way you could satisfy both those terms and this
++License would be to refrain entirely from conveying the Program.
++
++  13. Use with the GNU Affero General Public License.
++
++  Notwithstanding any other provision of this License, you have
++permission to link or combine any covered work with a work licensed
++under version 3 of the GNU Affero General Public License into a single
++combined work, and to convey the resulting work.  The terms of this
++License will continue to apply to the part which is the covered work,
++but the special requirements of the GNU Affero General Public License,
++section 13, concerning interaction through a network will apply to the
++combination as such.
++
++  14. Revised Versions of this License.
++
++  The Free Software Foundation may publish revised and/or new versions of
++the GNU General Public License from time to time.  Such new versions will
++be similar in spirit to the present version, but may differ in detail to
++address new problems or concerns.
++
++  Each version is given a distinguishing version number.  If the
++Program specifies that a certain numbered version of the GNU General
++Public License "or any later version" applies to it, you have the
++option of following the terms and conditions either of that numbered
++version or of any later version published by the Free Software
++Foundation.  If the Program does not specify a version number of the
++GNU General Public License, you may choose any version ever published
++by the Free Software Foundation.
++
++  If the Program specifies that a proxy can decide which future
++versions of the GNU General Public License can be used, that proxy's
++public statement of acceptance of a version permanently authorizes you
++to choose that version for the Program.
++
++  Later license versions may give you additional or different
++permissions.  However, no additional obligations are imposed on any
++author or copyright holder as a result of your choosing to follow a
++later version.
++
++  15. Disclaimer of Warranty.
++
++  THERE IS NO WARRANTY FOR THE PROGRAM, TO THE EXTENT PERMITTED BY
++APPLICABLE LAW.  EXCEPT WHEN OTHERWISE STATED IN WRITING THE COPYRIGHT
++HOLDERS AND/OR OTHER PARTIES PROVIDE THE PROGRAM "AS IS" WITHOUT WARRANTY
++OF ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING, BUT NOT LIMITED TO,
++THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++PURPOSE.  THE ENTIRE RISK AS TO THE QUALITY AND PERFORMANCE OF THE PROGRAM
++IS WITH YOU.  SHOULD THE PROGRAM PROVE DEFECTIVE, YOU ASSUME THE COST OF
++ALL NECESSARY SERVICING, REPAIR OR CORRECTION.
++
++  16. Limitation of Liability.
++
++  IN NO EVENT UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN WRITING
++WILL ANY COPYRIGHT HOLDER, OR ANY OTHER PARTY WHO MODIFIES AND/OR CONVEYS
++THE PROGRAM AS PERMITTED ABOVE, BE LIABLE TO YOU FOR DAMAGES, INCLUDING ANY
++GENERAL, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES ARISING OUT OF THE
++USE OR INABILITY TO USE THE PROGRAM (INCLUDING BUT NOT LIMITED TO LOSS OF
++DATA OR DATA BEING RENDERED INACCURATE OR LOSSES SUSTAINED BY YOU OR THIRD
++PARTIES OR A FAILURE OF THE PROGRAM TO OPERATE WITH ANY OTHER PROGRAMS),
++EVEN IF SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE POSSIBILITY OF
++SUCH DAMAGES.
++
++  17. Interpretation of Sections 15 and 16.
++
++  If the disclaimer of warranty and limitation of liability provided
++above cannot be given local legal effect according to their terms,
++reviewing courts shall apply local law that most closely approximates
++an absolute waiver of all civil liability in connection with the
++Program, unless a warranty or assumption of liability accompanies a
++copy of the Program in return for a fee.
++
++                     END OF TERMS AND CONDITIONS
++
++            How to Apply These Terms to Your New Programs
++
++  If you develop a new program, and you want it to be of the greatest
++possible use to the public, the best way to achieve this is to make it
++free software which everyone can redistribute and change under these terms.
++
++  To do so, attach the following notices to the program.  It is safest
++to attach them to the start of each source file to most effectively
++state the exclusion of warranty; and each file should have at least
++the "copyright" line and a pointer to where the full notice is found.
++
++    <one line to give the program's name and a brief idea of what it does.>
++    Copyright (C) <year>  <name of author>
++
++    This program is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 3 of the License, or
++    (at your option) any later version.
++
++    This program is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++Also add information on how to contact you by electronic and paper mail.
++
++  If the program does terminal interaction, make it output a short
++notice like this when it starts in an interactive mode:
++
++    <program>  Copyright (C) <year>  <name of author>
++    This program comes with ABSOLUTELY NO WARRANTY; for details type `show w'.
++    This is free software, and you are welcome to redistribute it
++    under certain conditions; type `show c' for details.
++
++The hypothetical commands `show w' and `show c' should show the appropriate
++parts of the General Public License.  Of course, your program's commands
++might be different; for a GUI interface, you would use an "about box".
++
++  You should also get your employer (if you work as a programmer) or school,
++if any, to sign a "copyright disclaimer" for the program, if necessary.
++For more information on this, and how to apply and follow the GNU GPL, see
++<https://www.gnu.org/licenses/>.
++
++  The GNU General Public License does not permit incorporating your program
++into proprietary programs.  If your program is a subroutine library, you
++may consider it more useful to permit linking proprietary applications with
++the library.  If this is what you want to do, use the GNU Lesser General
++Public License instead of this License.  But first, please read
++<https://www.gnu.org/licenses/why-not-lgpl.html>.
+diff --git a/firmware/main/apps/app_body/aquarium/NOTICE.md b/firmware/main/apps/app_body/aquarium/NOTICE.md
+new file mode 100644
+index 0000000..f38e58e
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/NOTICE.md
+@@ -0,0 +1,25 @@
++# 来源与许可说明
++
++**English summary:** this directory ports the behavioural and visual model of the
++HoloCubic electronic aquarium (CyberAquarium) to the StackChan display, and is
++therefore distributed under GPL-3.0. Everything is drawn procedurally — no
++upstream bitmaps, fonts or sprite sheets are shipped. See the repository-level
++`NOTICE.md` for the full third-party analysis.
++
++## 行为与视觉模型
++
++参考对象：`clocteck/holocubic-apps` 的 CyberAquarium（HoloCubic 电子鱼缸）。
++
++- 路径：`CyberAquarium/package`
++- 提交：`cc12f5a1ac65d57f37928f24513390ef678dffbd`（包版本 1.1.3）
++- 该目录内 `LICENSE` 为 GNU GPL v3；本衍生源码随附同一许可证文本（即本目录 `LICENSE`）
++
++当前鱼形不是原 HoloCubic 字模，而是按视觉参考绘制的独立矢量点集；鱼的运动、行波与漫游
++语义由网页版移植为 C++。移植只取行为与绘制语义，**不含**任何上游位图、字体或精灵表；
++渲染完全程序化，结果直接写入本固件已有的 LVGL 显示缓冲。
++
++## 验证边界
++
++本移植随本补丁一起分发，**未**在本仓库中做 ESP-IDF 编译与真机硬件验证。上游 HoloCubic
++鱼缸项目自身的编译、烧录与验收记录属于该项目，不作为本移植已验证的声明。修改源码或编译
++环境后，应重新进行相应验证。
+diff --git a/firmware/main/apps/app_body/aquarium/aquarium_scene.h b/firmware/main/apps/app_body/aquarium/aquarium_scene.h
+new file mode 100644
+index 0000000..7d817d9
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/aquarium_scene.h
+@@ -0,0 +1,63 @@
++#pragma once
++#include "fish.h"
++#include "food.h"
++#include "bubbles.h"
++#include "plants.h"
++#include <algorithm>
++
++// Called only by the Body UI task under its LVGL lock.
++// The renderer stays independent of network and board peripheral ownership.
++class AquariumScene {
++public:
++    int fishCount = 3;
++    float fishSize = 1.0f;
++    uint32_t colors[3] = {0x62F6FF, 0x70F5EF, 0x8AF8EE};
++    uint32_t background = 0x071A2C;
++    bool enabledBubbles = true;
++    void apply() {
++        for (int i = 0; i < 3; ++i) {
++            fishes[i].scale = fishes[i].baseScale * fishSize;
++            fishes[i].color = Renderer::rgb(colors[i] >> 16, colors[i] >> 8, colors[i]);
++        }
++    }
++    void begin() {
++        renderer.begin();
++        initFishGeometry();
++        createFishes(fishes, 3, 1.0f, random);
++        apply();
++        resetFood(food);
++        bubbles.reset();
++        elapsed = 0;
++        hasFed = false;
++    }
++    bool feed(uint32_t now) {
++        if (hasFed && uint32_t(now - lastFeed) < 1500) return false;
++        spawnFood(food, 120.0f, 48.0f, random);
++        lastFeed = now;
++        hasFed = true;
++        return true;
++    }
++    const uint16_t* frame(float dt) {
++        dt = std::max(0.0001f, std::min(dt, 0.05f));
++        elapsed += dt;
++        updateFood(food, dt, elapsed);
++        for (int i = 0; i < fishCount; ++i) updateFish(fishes[i], dt, elapsed, food, kMaxFood, random);
++        separateFishes(fishes, fishCount, dt);
++        bubbles.update(dt, elapsed, enabledBubbles, random);
++        renderer.clear(Renderer::rgb(background >> 16, background >> 8, background));
++        drawPlants(renderer, elapsed);
++        if (enabledBubbles) bubbles.draw(renderer);
++        drawFood(renderer, food);
++        for (int i = 0; i < fishCount; ++i) drawFish(renderer, fishes[i], elapsed);
++        return renderer.pixels();
++    }
++private:
++    Renderer renderer;
++    Random random;
++    Fish fishes[3]{};
++    FoodPellet food[kMaxFood]{};
++    BubbleSystem bubbles;
++    float elapsed = 0;
++    uint32_t lastFeed = 0;
++    bool hasFed = false;
++};
+diff --git a/firmware/main/apps/app_body/aquarium/bubbles.cpp b/firmware/main/apps/app_body/aquarium/bubbles.cpp
+new file mode 100644
+index 0000000..55949f5
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/bubbles.cpp
+@@ -0,0 +1,53 @@
++#include "bubbles.h"
++
++#include <math.h>
++#include <string.h>
++
++void BubbleSystem::reset() {
++  memset(items_, 0, sizeof(items_));
++  clock_ = 0;
++}
++
++void BubbleSystem::spawn(Random& random) {
++  const float origins[] = {34.0f, 50.0f, 198.0f, 215.0f};
++  for (uint8_t index = 0; index < kLimit; ++index) {
++    if (items_[index].active) continue;
++    Bubble& bubble = items_[index];
++    const uint8_t origin = random.next() % 4;
++    bubble.x = origins[origin] + (random.unit() - 0.5f) * 10.0f;
++    bubble.y = 215.0f + random.unit() * 10.0f;
++    bubble.radius = 1.1f + random.unit() * 1.7f;
++    bubble.speed = 9.0f + random.unit() * 11.0f;
++    bubble.phase = random.unit() * 6.28318530718f;
++    bubble.active = true;
++    return;
++  }
++}
++
++void BubbleSystem::update(float dt, float elapsed, bool enabled, Random& random) {
++  if (!enabled) {
++    reset();
++    return;
++  }
++  clock_ += dt;
++  if (clock_ >= 0.48f) {
++    clock_ = fmodf(clock_, 0.48f);
++    spawn(random);
++  }
++  for (uint8_t index = 0; index < kLimit; ++index) {
++    Bubble& bubble = items_[index];
++    if (!bubble.active) continue;
++    bubble.y -= bubble.speed * dt;
++    bubble.x += FastTrig::sine(elapsed * 2.0f + bubble.phase) * 3.0f * dt;
++    if (bubble.y < 13.0f) bubble.active = false;
++  }
++}
++
++void BubbleSystem::draw(Renderer& renderer) const {
++  for (uint8_t index = 0; index < kLimit; ++index) {
++    const Bubble& bubble = items_[index];
++    if (bubble.active) {
++      renderer.drawCircle(bubble.x, bubble.y, bubble.radius, Renderer::rgb(0x6B, 0xC9, 0xD5), 0.9f);
++    }
++  }
++}
+diff --git a/firmware/main/apps/app_body/aquarium/bubbles.h b/firmware/main/apps/app_body/aquarium/bubbles.h
+new file mode 100644
+index 0000000..f1bb812
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/bubbles.h
+@@ -0,0 +1,30 @@
++#pragma once
++
++#include <stdint.h>
++
++#include "renderer.h"
++#include "rng.h"
++
++struct Bubble {
++  float x;
++  float y;
++  float radius;
++  float speed;
++  float phase;
++  bool active;
++};
++
++class BubbleSystem {
++ public:
++  static constexpr uint8_t kLimit = 12;
++
++  void reset();
++  void update(float dt, float elapsed, bool enabled, Random& random);
++  void draw(Renderer& renderer) const;
++
++ private:
++  void spawn(Random& random);
++
++  Bubble items_[kLimit];
++  float clock_;
++};
+diff --git a/firmware/main/apps/app_body/aquarium/config.h b/firmware/main/apps/app_body/aquarium/config.h
+new file mode 100644
+index 0000000..cf1a014
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/config.h
+@@ -0,0 +1,10 @@
++#pragma once
++#include <stdint.h>
++// StackChan already owns its LVGL display; this port adds no panel or bus
++// setup of its own.
++namespace AquariumConfig {
++constexpr float kTankScale = 0.90f;
++constexpr uint16_t kRotation = 0;
++constexpr bool kMirrorX = false;
++constexpr int8_t kOffsetX = 0, kOffsetY = 0;
++}
+diff --git a/firmware/main/apps/app_body/aquarium/fast_trig.cpp b/firmware/main/apps/app_body/aquarium/fast_trig.cpp
+new file mode 100644
+index 0000000..68a6d54
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/fast_trig.cpp
+@@ -0,0 +1,15 @@
++#include "fast_trig.h"
++
++#include <math.h>
++
++namespace FastTrig {
++
++float sineTable[kTableSize + 1];
++
++void init() {
++  for (int index = 0; index <= kTableSize; ++index) {
++    sineTable[index] = sinf(static_cast<float>(index) * kTau / kTableSize);
++  }
++}
++
++}  // namespace FastTrig
+diff --git a/firmware/main/apps/app_body/aquarium/fast_trig.h b/firmware/main/apps/app_body/aquarium/fast_trig.h
+new file mode 100644
+index 0000000..6906425
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/fast_trig.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include <stdint.h>
++
++namespace FastTrig {
++
++constexpr int kTableBits = 8;
++constexpr int kTableSize = 1 << kTableBits;
++constexpr int kTableMask = kTableSize - 1;
++constexpr float kTau = 6.28318530717958647692f;
++constexpr float kHalfPi = 1.57079632679489661923f;
++constexpr float kAngleToTable = kTableSize / kTau;
++
++extern float sineTable[kTableSize + 1];
++
++void init();
++
++// 256-entry interpolated sine table. Maximum interpolation error is below
++// 0.00008, far below one display pixel for the aquarium's animation amplitudes.
++inline float sine(float angle) {
++  const float scaled = angle * kAngleToTable;
++  int32_t base = static_cast<int32_t>(scaled);
++  if (scaled < 0.0f) --base;
++  const float fraction = scaled - static_cast<float>(base);
++  const int32_t index = base & kTableMask;
++  const float first = sineTable[index];
++  return first + (sineTable[index + 1] - first) * fraction;
++}
++
++inline float cosine(float angle) { return sine(angle + kHalfPi); }
++
++}  // namespace FastTrig
+diff --git a/firmware/main/apps/app_body/aquarium/fish.cpp b/firmware/main/apps/app_body/aquarium/fish.cpp
+new file mode 100644
+index 0000000..d0886fe
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/fish.cpp
+@@ -0,0 +1,299 @@
++#include "fish.h"
++
++#include <math.h>
++
++#include "config.h"
++#include "food.h"
++
++namespace {
++
++constexpr float kTau = 6.28318530718f;
++constexpr float kTankLeft = 5.0f;
++constexpr float kTankRight = 235.0f;
++constexpr float kTankTop = 10.0f;
++constexpr float kTankBottom = 228.0f;
++
++const float kBaseScales[] = {0.72f, 0.84f, 0.96f};
++const float kSpeeds[] = {21.0f, 18.0f, 20.0f};
++const float kInitialX[] = {72.0f, 156.0f, 116.0f};
++const float kInitialY[] = {68.0f, 126.0f, 178.0f};
++
++// Exact browser-version silhouette: a pointed head, three equal-height arcs,
++// an oval eye and a separated two-stroke tail. No font or glyph dependency.
++const Point kHead[] = {{27, -6.5f}, {39, 0}, {27, 6.5f}};
++const Point kTailLeft[] = {{-48, -6}, {-40, 0}, {-48, 6}};
++const Point kTailRight[] = {{-26, -6}, {-34, 0}, {-26, 6}};
++Point bodyArcs[3][17];
++
++float clamp(float value, float low, float high) {
++  return value < low ? low : (value > high ? high : value);
++}
++
++struct Bounds {
++  float left;
++  float right;
++  float top;
++  float bottom;
++};
++
++Bounds fishBounds(const Fish& fish) {
++  const float halfWidth = 44.0f * fish.scale + 4.0f;
++  const float halfHeight = 15.0f * fish.scale + 3.0f;
++  return {kTankLeft + halfWidth, kTankRight - halfWidth, kTankTop + halfHeight,
++          kTankBottom - halfHeight};
++}
++
++float randomDepth(const Fish& fish, Random& random) {
++  const Bounds bounds = fishBounds(fish);
++  // Mostly return to a personal water layer; occasional excursions keep
++  // paths crossing naturally instead of assigning rigid swimming lanes.
++  if (random.unit() < 0.12f)
++    return bounds.top + random.unit() * (bounds.bottom - bounds.top);
++  const float center = kInitialY[(fish.id - 1) % 3];
++  return clamp(center + random.range(-19.0f, 19.0f), bounds.top, bounds.bottom);
++}
++
++Point mouthPosition(const Fish& fish) {
++  const int8_t direction = fish.visualDirection ? fish.visualDirection : fish.direction;
++  return {fish.x + direction * 39.0f * fish.scale, fish.y};
++}
++
++struct NearestFood {
++  FoodPellet* pellet;
++  float distance;
++};
++
++NearestFood nearestFood(Fish& fish, FoodPellet* food, size_t count) {
++  FoodPellet* nearest = nullptr;
++  float bestDistance = 1.0e9f;
++  const Point mouth = mouthPosition(fish);
++  for (size_t index = 0; index < count; ++index) {
++    if (!food[index].active) continue;
++    const float dx = food[index].x - mouth.x;
++    const float dy = food[index].y - mouth.y;
++    const float distance = hypotf(dx, dy);
++    if (distance < bestDistance) {
++      nearest = &food[index];
++      bestDistance = distance;
++    }
++  }
++  return {nearest, bestDistance};
++}
++
++FishMotion getFishMotionInternal(const Fish& fish) {
++  const float speed = hypotf(fish.vx, fish.vy);
++  const float activity = clamp((speed - 1.8f) / 11.0f, 0.0f, 1.0f);
++  const int8_t direction = fish.visualDirection ? fish.visualDirection : fish.direction;
++  const float slope = clamp(fish.vy / fmaxf(fabsf(fish.vx), 8.0f), -0.22f, 0.22f);
++  const float theta = direction * slope;
++  return {direction, activity, FastTrig::cosine(theta), FastTrig::sine(theta)};
++}
++
++struct Wave {
++  float value;
++  float slope;
++};
++
++Wave swimWave(const Fish& fish, float localX, float elapsed, float activity) {
++  const float tailWeight = clamp((39.0f - localX) / 87.0f, 0.0f, 1.0f);
++  const float amplitude = 1.0f + tailWeight * 2.4f;
++  const float phase = elapsed * 4.0f + localX * 0.095f + fish.phase;
++  const float sine = FastTrig::sine(phase);
++  const float cosine = FastTrig::cosine(phase);
++  return {sine * amplitude * activity,
++          ((-2.4f / 87.0f) * sine + amplitude * 0.095f * cosine) * activity};
++}
++
++Point transformLocal(const Fish& fish, const FishMotion& motion, float localX, float localY) {
++  const float reflectedX = localX * motion.direction;
++  return {fish.x + (reflectedX * motion.cosine - localY * motion.sine) * fish.scale,
++          fish.y + (reflectedX * motion.sine + localY * motion.cosine) * fish.scale};
++}
++
++template <size_t N>
++void strokeFish(Renderer& renderer, const Fish& fish, const FishMotion& motion,
++                const Point (&points)[N], float elapsed) {
++  Point transformed[N];
++  for (size_t index = 0; index < N; ++index) {
++    // One traveling wave deforms head, all three body arcs, eye and tail.
++    const Wave wave = swimWave(fish, points[index].x, elapsed, motion.activity);
++    transformed[index] = transformLocal(fish, motion, points[index].x, points[index].y + wave.value);
++  }
++  // Dark wide under-stroke approximates the browser's restrained glow without
++  // alpha-blending the complete framebuffer.
++  renderer.drawPath(transformed, N, Renderer::rgb(4, 45, 48), 4.2f);
++  renderer.drawPath(transformed, N, fish.color, 2.15f);
++}
++
++}  // namespace
++
++void initFishGeometry() {
++  const float baseX[] = {6.0f, -4.0f, -14.0f};
++  for (uint8_t arc = 0; arc < 3; ++arc) {
++    for (uint8_t segment = 0; segment <= 16; ++segment) {
++      const float ratio = static_cast<float>(segment) / 16.0f;
++      bodyArcs[arc][segment] = {baseX[arc] - sinf(ratio * 3.14159265359f) * 5.5f,
++                                -12.0f + ratio * 24.0f};
++    }
++  }
++}
++
++void createFishes(Fish* fishes, uint8_t count, float size, Random& random) {
++  if (count < 1) count = 1;
++  if (count > 3) count = 3;
++  size = clamp(size, 0.6f, 1.4f);
++  for (uint8_t index = 0; index < count; ++index) {
++    const int8_t direction = index == 1 ? -1 : 1;
++    Fish& fish = fishes[index];
++    fish.id = index + 1;
++    fish.x = kInitialX[index];
++    fish.y = kInitialY[index];
++    fish.vx = direction * kSpeeds[index] * 0.85f;
++    fish.vy = 0;
++    fish.direction = direction;
++    fish.desiredDirection = direction;
++    fish.visualDirection = direction;
++    fish.turnProgress = 0;
++    fish.baseScale = kBaseScales[index];
++    fish.scale = fish.baseScale * size;
++    fish.speed = kSpeeds[index];
++    fish.phase = random.unit() * kTau;
++    fish.color = index == 0 ? Renderer::rgb(0x62, 0xF6, 0xFF)
++                            : (index == 1 ? Renderer::rgb(0x70, 0xF5, 0xEF)
++                                          : Renderer::rgb(0x8A, 0xF8, 0xEE));
++    fish.state = FishState::Wander;
++    fish.timer = random.range(3.5f, 8.5f);
++    fish.preferredY = randomDepth(fish, random);
++  }
++}
++
++void updateFish(Fish& fish, float dt, float elapsed, FoodPellet* food, size_t foodCount,
++                Random& random) {
++  const Bounds bounds = fishBounds(fish);
++  fish.timer -= dt;
++
++  if (fish.state == FishState::Rest) {
++    const float damping = expf(-2.5f * dt);
++    fish.vx *= damping;
++    fish.vy *= damping;
++    if (fish.timer <= 0) {
++      fish.state = FishState::Wander;
++      fish.desiredDirection = random.unit() > 0.5f ? 1 : -1;
++      fish.preferredY = randomDepth(fish, random);
++      fish.timer = random.range(5.0f, 10.0f);
++    }
++  } else {
++    NearestFood target = nearestFood(fish, food, foodCount);
++    if (target.pellet != nullptr) {
++      fish.state = FishState::Seek;
++      const Point mouth = mouthPosition(fish);
++      const float dx = target.pellet->x - mouth.x;
++      const float dy = target.pellet->y - mouth.y;
++      const float distance = fmaxf(1.0f, hypotf(dx, dy));
++      const float desiredSpeed = fish.speed * 1.45f * clamp(distance / 18.0f, 0.35f, 1.0f);
++      const float blend = 1.0f - expf(-4.0f * dt);
++      fish.vx += ((dx / distance) * desiredSpeed - fish.vx) * blend;
++      fish.vy += ((dy / distance) * desiredSpeed - fish.vy) * blend;
++      fish.desiredDirection = dx >= 0 ? 1 : -1;
++      // Slight size compensation also lets the largest fish reach food resting
++      // at y=221, avoiding the old unreachable-bottom-food deadlock.
++      if (target.distance < 12.0f + fish.scale * 4.0f) {
++        target.pellet->active = false;
++        fish.state = FishState::Wander;
++        fish.timer = random.range(3.0f, 6.0f);
++        fish.preferredY = randomDepth(fish, random);
++      }
++    } else {
++      if (fish.state == FishState::Seek) {
++        fish.timer = random.range(3.0f, 6.0f);
++        fish.preferredY = randomDepth(fish, random);
++      }
++      fish.state = FishState::Wander;
++      if (fish.timer <= 0) {
++        fish.preferredY = randomDepth(fish, random);
++        fish.timer = random.range(4.0f, 10.0f);
++        if (random.unit() < 0.26f) {
++          fish.state = FishState::Rest;
++          fish.timer = random.range(1.6f, 4.2f);
++        } else if (random.unit() < 0.58f) {
++          fish.desiredDirection = -fish.desiredDirection;
++        }
++      }
++      const float horizontalBlend = 1.0f - expf(-2.2f * dt);
++      const float verticalBlend = 1.0f - expf(-1.8f * dt);
++      const float depthSpeed = clamp((fish.preferredY - fish.y) * 0.65f, -17.0f, 17.0f);
++      const float verticalTarget = depthSpeed + sinf(elapsed * 0.9f + fish.phase) * 2.2f;
++      fish.vx += (fish.desiredDirection * fish.speed - fish.vx) * horizontalBlend;
++      fish.vy += (verticalTarget - fish.vy) * verticalBlend;
++    }
++  }
++
++  fish.x += fish.vx * dt;
++  fish.y += fish.vy * dt;
++
++  if (fish.x < bounds.left) {
++    fish.x = bounds.left;
++    fish.desiredDirection = 1;
++    fish.vx = fmaxf(0.0f, fish.vx);
++  } else if (fish.x > bounds.right) {
++    fish.x = bounds.right;
++    fish.desiredDirection = -1;
++    fish.vx = fminf(0.0f, fish.vx);
++  }
++  if (fish.y < bounds.top) {
++    fish.y = bounds.top;
++    fish.vy = fabsf(fish.vy) * 0.35f;
++  } else if (fish.y > bounds.bottom) {
++    fish.y = bounds.bottom;
++    fish.vy = -fabsf(fish.vy) * 0.35f;
++  }
++
++  if (fabsf(fish.vx) > 4.5f) fish.direction = fish.vx > 0 ? 1 : -1;
++  if (fish.turnProgress > 0) {
++    fish.turnProgress += dt / 0.45f;
++    if (fish.turnProgress >= 0.5f) fish.visualDirection = fish.direction;
++    if (fish.turnProgress >= 1.0f) fish.turnProgress = 0;
++  } else if (fish.visualDirection != fish.direction) {
++    fish.turnProgress = 0.001f;
++  }
++}
++
++FishMotion getFishMotion(const Fish& fish) { return getFishMotionInternal(fish); }
++
++void drawFish(Renderer& renderer, const Fish& fish, float elapsed) {
++  const FishMotion motion = getFishMotionInternal(fish);
++  strokeFish(renderer, fish, motion, kTailLeft, elapsed);
++  strokeFish(renderer, fish, motion, kTailRight, elapsed);
++  for (uint8_t arc = 0; arc < 3; ++arc) strokeFish(renderer, fish, motion, bodyArcs[arc], elapsed);
++  strokeFish(renderer, fish, motion, kHead, elapsed);
++  const Wave eyeWave = swimWave(fish, 18.0f, elapsed, motion.activity);
++  const Point eye = transformLocal(fish, motion, 18.0f, eyeWave.value);
++  const float rotation = atan2f(motion.sine, motion.cosine) + atanf(eyeWave.slope);
++  renderer.drawEllipse(eye.x, eye.y, 4.8f * fish.scale, 6.2f * fish.scale,
++                       Renderer::rgb(4, 45, 48), 4.2f, rotation);
++  renderer.drawEllipse(eye.x, eye.y, 4.8f * fish.scale, 6.2f * fish.scale, fish.color, 2.15f,
++                       rotation);
++}
++
++void separateFishes(Fish* fishes, size_t count, float dt) {
++  // Soft vertical steering, not position correction or a collision bounce.
++  // Symmetric pair forces avoid update-order bias. Feeding fish can gather.
++  for (size_t i = 0; i < count; ++i) {
++    for (size_t j = i + 1; j < count; ++j) {
++      auto& a = fishes[i];
++      auto& b = fishes[j];
++      if (a.state == FishState::Seek || b.state == FishState::Seek) continue;
++      const float dx = fabsf(a.x - b.x);
++      const float dy = a.y - b.y;
++      const float reachX = 44.0f * (a.scale + b.scale) + 12.0f;
++      const float reachY = 17.0f * (a.scale + b.scale) + 12.0f;
++      if (dx >= reachX || fabsf(dy) >= reachY) continue;
++      const float weight = (1.0f - dx / reachX) * (1.0f - fabsf(dy) / reachY);
++      const float direction = fabsf(dy) < 0.5f ? (a.id < b.id ? -1.0f : 1.0f)
++                                              : (dy < 0 ? -1.0f : 1.0f);
++      const float impulse = direction * 30.0f * weight * dt;
++      a.vy = clamp(a.vy + impulse, -20.0f, 20.0f);
++      b.vy = clamp(b.vy - impulse, -20.0f, 20.0f);
++    }
++  }
++}
+diff --git a/firmware/main/apps/app_body/aquarium/fish.h b/firmware/main/apps/app_body/aquarium/fish.h
+new file mode 100644
+index 0000000..c61ab1b
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/fish.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "renderer.h"
++#include "rng.h"
++
++struct FoodPellet;
++
++enum class FishState : uint8_t { Wander, Rest, Seek };
++
++struct FishMotion {
++  int8_t direction;
++  float activity;
++  float cosine;
++  float sine;
++};
++
++struct Fish {
++  uint8_t id;
++  float x;
++  float y;
++  float vx;
++  float vy;
++  int8_t direction;
++  int8_t desiredDirection;
++  int8_t visualDirection;
++  float turnProgress;
++  float baseScale;
++  float scale;
++  float speed;
++  float phase;
++  uint16_t color;
++  float preferredY;
++  FishState state;
++  float timer;
++};
++
++void initFishGeometry();
++void createFishes(Fish* fishes, uint8_t count, float size, Random& random);
++void updateFish(Fish& fish, float dt, float elapsed, FoodPellet* food, size_t foodCount,
++                Random& random);
++FishMotion getFishMotion(const Fish& fish);
++void drawFish(Renderer& renderer, const Fish& fish, float elapsed);
++
++void separateFishes(Fish* fishes, size_t count, float dt);
+diff --git a/firmware/main/apps/app_body/aquarium/food.cpp b/firmware/main/apps/app_body/aquarium/food.cpp
+new file mode 100644
+index 0000000..cc6ae0a
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/food.cpp
+@@ -0,0 +1,46 @@
++#include "food.h"
++
++#include <math.h>
++
++namespace {
++
++float clamp(float value, float low, float high) {
++  return value < low ? low : (value > high ? high : value);
++}
++
++}  // namespace
++
++void resetFood(FoodPellet* food) {
++  for (uint8_t index = 0; index < kMaxFood; ++index) food[index].active = false;
++}
++
++void spawnFood(FoodPellet* food, float x, float y, Random& random) {
++  uint8_t spawned = 0;
++  for (uint8_t index = 0; index < kMaxFood && spawned < 5; ++index) {
++    if (food[index].active) continue;
++    FoodPellet& pellet = food[index];
++    pellet.x = clamp(x + (random.unit() - 0.5f) * 24.0f, 14.0f, 226.0f);
++    pellet.y = clamp(y + (random.unit() - 0.5f) * 8.0f, 18.0f, 190.0f);
++    pellet.vy = 8.0f + random.unit() * 6.0f;
++    pellet.phase = random.unit() * 6.28318530718f;
++    pellet.active = true;
++    ++spawned;
++  }
++}
++
++void updateFood(FoodPellet* food, float dt, float elapsed) {
++  for (uint8_t index = 0; index < kMaxFood; ++index) {
++    FoodPellet& pellet = food[index];
++    if (!pellet.active) continue;
++    pellet.y = fminf(221.0f, pellet.y + pellet.vy * dt);
++    pellet.x += FastTrig::sine(elapsed * 1.4f + pellet.phase) * 0.7f * dt;
++  }
++}
++
++void drawFood(Renderer& renderer, const FoodPellet* food) {
++  for (uint8_t index = 0; index < kMaxFood; ++index) {
++    if (food[index].active) {
++      renderer.drawCircle(food[index].x, food[index].y, 1.15f, Renderer::rgb(0xD8, 0xC7, 0x7A), 1.0f);
++    }
++  }
++}
+diff --git a/firmware/main/apps/app_body/aquarium/food.h b/firmware/main/apps/app_body/aquarium/food.h
+new file mode 100644
+index 0000000..947bd74
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/food.h
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include <stdint.h>
++
++#include "renderer.h"
++#include "rng.h"
++
++struct FoodPellet {
++  float x;
++  float y;
++  float vy;
++  float phase;
++  bool active;
++};
++
++constexpr uint8_t kMaxFood = 12;
++
++void resetFood(FoodPellet* food);
++void spawnFood(FoodPellet* food, float x, float y, Random& random);
++void updateFood(FoodPellet* food, float dt, float elapsed);
++void drawFood(Renderer& renderer, const FoodPellet* food);
+diff --git a/firmware/main/apps/app_body/aquarium/plants.cpp b/firmware/main/apps/app_body/aquarium/plants.cpp
+new file mode 100644
+index 0000000..d766dd0
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/plants.cpp
+@@ -0,0 +1,63 @@
++#include "plants.h"
++
++#include <math.h>
++#include <stddef.h>
++
++namespace {
++
++struct Grass {
++  float x;
++  float y;
++  float height;
++  float width;
++  float lean;
++  float phase;
++  uint16_t color;
++};
++
++const Grass kGrasses[] = {
++    // Roots reach the physical display edge after 0.90 scaling and rotation.
++    // Heights include the 29-unit root extension, preserving the original tips.
++    {24, 253, 107, 7, -8, 0.2f, Renderer::rgb(0x2F, 0x9E, 0x88)},
++    {40, 253, 125, 8, 5, 1.5f, Renderer::rgb(0x43, 0xC7, 0xA9)},
++    {57, 253, 87, 6, 8, 2.4f, Renderer::rgb(0x36, 0x9B, 0x86)},
++    {72, 253, 63, 0, 0, 0.8f, Renderer::rgb(0x2D, 0x82, 0x72)},
++    {181, 253, 69, 0, 0, 2.1f, Renderer::rgb(0x2D, 0x82, 0x72)},
++    {196, 253, 117, 8, -6, 2.8f, Renderer::rgb(0x43, 0xC7, 0xA9)},
++    {212, 253, 97, 7, 6, 1.9f, Renderer::rgb(0x36, 0xB9, 0x9C)},
++    {225, 253, 75, 0, 0, 0.4f, Renderer::rgb(0x2D, 0x82, 0x72)},
++};
++
++Point grassPoint(const Grass& grass, float ratio, float elapsed) {
++  const float sway = FastTrig::sine(elapsed * 0.95f + grass.phase + ratio * 1.7f) * 4.2f * ratio;
++  return {grass.x + grass.lean * ratio + sway, grass.y - grass.height * ratio};
++}
++
++}  // namespace
++
++void drawPlants(Renderer& renderer, float elapsed) {
++  for (size_t grassIndex = 0; grassIndex < sizeof(kGrasses) / sizeof(kGrasses[0]); ++grassIndex) {
++    const Grass& grass = kGrasses[grassIndex];
++    if (grass.width == 0) {
++      Point line[7];
++      for (uint8_t segment = 0; segment <= 6; ++segment) {
++        line[segment] = grassPoint(grass, static_cast<float>(segment) / 6.0f, elapsed);
++      }
++      renderer.drawPath(line, 7, grass.color, 1.1f);
++      continue;
++    }
++
++    Point outline[18];
++    Point center[9];
++    for (uint8_t segment = 0; segment <= 8; ++segment) {
++      const float ratio = static_cast<float>(segment) / 8.0f;
++      const Point point = grassPoint(grass, ratio, elapsed);
++      const float half = grass.width * (1.0f - ratio) * 0.5f;
++      outline[segment] = {point.x - half, point.y};
++      outline[17 - segment] = {point.x + half, point.y};
++      center[segment] = point;
++    }
++    renderer.drawPath(outline, 18, grass.color, 1.0f, true);
++    renderer.drawPath(center, 9, Renderer::rgb(25, 105, 88), 0.8f);
++  }
++}
+diff --git a/firmware/main/apps/app_body/aquarium/plants.h b/firmware/main/apps/app_body/aquarium/plants.h
+new file mode 100644
+index 0000000..e270228
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/plants.h
+@@ -0,0 +1,5 @@
++#pragma once
++
++#include "renderer.h"
++
++void drawPlants(Renderer& renderer, float elapsed);
+diff --git a/firmware/main/apps/app_body/aquarium/renderer.cpp b/firmware/main/apps/app_body/aquarium/renderer.cpp
+new file mode 100644
+index 0000000..2780b94
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/renderer.cpp
+@@ -0,0 +1,141 @@
++#include "renderer.h"
++
++#include <math.h>
++#include <esp_heap_caps.h>
++#include <cassert>
++#include <string.h>
++
++#include "config.h"
++
++
++uint16_t* Renderer::frame_ = nullptr;
++
++void Renderer::begin() {
++  if (!frame_) frame_ = static_cast<uint16_t*>(heap_caps_malloc(kWidth * kHeight * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++  assert(frame_);
++  FastTrig::init();
++  clear(0);
++}
++
++void Renderer::clear(uint16_t color) {
++  const uint32_t pair = static_cast<uint32_t>(color) | (static_cast<uint32_t>(color) << 16);
++  uint32_t* words = reinterpret_cast<uint32_t*>(frame_);
++  for (uint32_t index = 0; index < (kWidth * kHeight) / 2; ++index) words[index] = pair;
++}
++
++void Renderer::present() {}
++
++Point Renderer::toScreen(float x, float y) const {
++  using namespace AquariumConfig;
++  const float localX = (x - 120.0f) * kTankScale;
++  const float localY = (y - 120.0f) * kTankScale;
++  float rotatedX = localX;
++  float rotatedY = localY;
++  switch (kRotation) {
++    case 90:
++      rotatedX = -localY;
++      rotatedY = localX;
++      break;
++    case 180:
++      rotatedX = -localX;
++      rotatedY = -localY;
++      break;
++    case 270:
++      rotatedX = localY;
++      rotatedY = -localX;
++      break;
++    default:
++      break;
++  }
++  if (kMirrorX) rotatedX = -rotatedX;
++  return {120.0f + kOffsetX + rotatedX, 120.0f + kOffsetY + rotatedY};
++}
++
++void Renderer::plotSpan(int16_t x0, int16_t x1, int16_t y, uint16_t color) {
++  if (y < 0 || y >= kHeight) return;
++  if (x0 < 0) x0 = 0;
++  if (x1 >= kWidth) x1 = kWidth - 1;
++  if (x0 > x1) return;
++  uint16_t* output = frame_ + static_cast<uint16_t>(y) * kWidth + x0;
++  for (int16_t x = x0; x <= x1; ++x) *output++ = color;
++}
++
++void Renderer::drawScreenLine(Point from, Point to, uint16_t color, float width) {
++  using namespace AquariumConfig;
++  const float scaledWidth = width * kTankScale;
++  int radius = static_cast<int>(scaledWidth * 0.5f + 0.5f);
++  if (radius > 6) radius = 6;
++  int x0 = static_cast<int>(lroundf(from.x - 0.5f));
++  int y0 = static_cast<int>(lroundf(from.y - 0.5f));
++  const int x1 = static_cast<int>(lroundf(to.x - 0.5f));
++  const int y1 = static_cast<int>(lroundf(to.y - 0.5f));
++  const int dx = x1 > x0 ? x1 - x0 : x0 - x1;
++  const int stepX = x0 < x1 ? 1 : -1;
++  const int negativeDy = y1 > y0 ? y0 - y1 : y1 - y0;
++  const int stepY = y0 < y1 ? 1 : -1;
++  int error = dx + negativeDy;
++  const int radiusSquared = radius * radius;
++
++  // Integer Bresenham with small round-cap span stamps. Cores without a
++  // hardware floating-point unit would otherwise spend millions of emulated
++  // float operations per frame; this keeps the same paths and stroke widths.
++  for (;;) {
++    for (int offsetY = -radius; offsetY <= radius; ++offsetY) {
++      int extent = 0;
++      while ((extent + 1) * (extent + 1) + offsetY * offsetY <= radiusSquared) ++extent;
++      plotSpan(static_cast<int16_t>(x0 - extent), static_cast<int16_t>(x0 + extent),
++               static_cast<int16_t>(y0 + offsetY), color);
++    }
++    if (x0 == x1 && y0 == y1) break;
++    const int doubledError = error * 2;
++    if (doubledError >= negativeDy) {
++      error += negativeDy;
++      x0 += stepX;
++    }
++    if (doubledError <= dx) {
++      error += dx;
++      y0 += stepY;
++    }
++  }
++}
++
++void Renderer::drawPath(const Point* points, size_t count, uint16_t color, float width, bool close) {
++  if (points == nullptr || count < 2) return;
++  Point previous = toScreen(points[0].x, points[0].y);
++  for (size_t index = 1; index < count; ++index) {
++    const Point current = toScreen(points[index].x, points[index].y);
++    drawScreenLine(previous, current, color, width);
++    previous = current;
++  }
++  if (close) drawScreenLine(previous, toScreen(points[0].x, points[0].y), color, width);
++}
++
++void Renderer::drawEllipse(float x, float y, float radiusX, float radiusY, uint16_t color,
++                           float width, float rotation) {
++  constexpr uint8_t kSegments = 20;
++  const float cosine = FastTrig::cosine(rotation);
++  const float sine = FastTrig::sine(rotation);
++  Point previous{};
++  for (uint8_t index = 0; index <= kSegments; ++index) {
++    const float angle = FastTrig::kTau * static_cast<float>(index % kSegments) / kSegments;
++    const float ellipseX = FastTrig::cosine(angle) * radiusX;
++    const float ellipseY = FastTrig::sine(angle) * radiusY;
++    const Point logical = {x + ellipseX * cosine - ellipseY * sine,
++                           y + ellipseX * sine + ellipseY * cosine};
++    const Point current = toScreen(logical.x, logical.y);
++    if (index > 0) drawScreenLine(previous, current, color, width);
++    previous = current;
++  }
++}
++
++void Renderer::drawCalibration() {
++  const uint16_t color = rgb(80, 220, 200);
++  const Point border[] = {{4, 4}, {236, 4}, {236, 236}, {4, 236}};
++  const Point arrowShaft[] = {{86, 138}, {150, 138}};
++  const Point arrowHeadTop[] = {{150, 138}, {136, 128}};
++  const Point arrowHeadBottom[] = {{150, 138}, {136, 148}};
++  drawPath(border, 4, color, 1.0f, true);
++  drawPath(arrowShaft, 2, color, 2.0f);
++  drawPath(arrowHeadTop, 2, color, 2.0f);
++  drawPath(arrowHeadBottom, 2, color, 2.0f);
++}
+diff --git a/firmware/main/apps/app_body/aquarium/renderer.h b/firmware/main/apps/app_body/aquarium/renderer.h
+new file mode 100644
+index 0000000..8184936
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/renderer.h
+@@ -0,0 +1,42 @@
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "fast_trig.h"
++
++struct Point {
++  float x;
++  float y;
++};
++
++class Renderer {
++ public:
++  static constexpr uint8_t kWidth = 240;
++  static constexpr uint8_t kHeight = 240;
++
++  const uint16_t* pixels() const { return frame_; }
++  void begin();
++  void clear(uint16_t color);
++  void present();
++
++  static constexpr uint16_t rgb(uint8_t red, uint8_t green, uint8_t blue) {
++    return static_cast<uint16_t>(((red & 0xF8) << 8) | ((green & 0xFC) << 3) | (blue >> 3));
++  }
++
++  void drawPath(const Point* points, size_t count, uint16_t color, float width = 1.0f,
++                bool close = false);
++  void drawEllipse(float x, float y, float radiusX, float radiusY, uint16_t color,
++                   float width = 1.0f, float rotation = 0.0f);
++  void drawCircle(float x, float y, float radius, uint16_t color, float width = 1.0f) {
++    drawEllipse(x, y, radius, radius, color, width, 0.0f);
++  }
++  void drawCalibration();
++
++ private:
++  Point toScreen(float x, float y) const;
++  void drawScreenLine(Point from, Point to, uint16_t color, float width);
++  void plotSpan(int16_t x0, int16_t x1, int16_t y, uint16_t color);
++
++  static uint16_t* frame_;
++};
+diff --git a/firmware/main/apps/app_body/aquarium/rng.h b/firmware/main/apps/app_body/aquarium/rng.h
+new file mode 100644
+index 0000000..e45f0fc
+--- /dev/null
++++ b/firmware/main/apps/app_body/aquarium/rng.h
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include <stdint.h>
++
++// Small deterministic PRNG: reproducible boot layout and no Arduino random-state
++// dependency. This is visual randomness, not cryptography.
++class Random {
++ public:
++  explicit Random(uint32_t seed = 0x00c6f15) : state_(seed ? seed : 1) {}
++
++  uint32_t next() {
++    uint32_t value = state_;
++    value ^= value << 13;
++    value ^= value >> 17;
++    value ^= value << 5;
++    state_ = value;
++    return value;
++  }
++
++  float unit() { return static_cast<float>(next() >> 8) / 16777216.0f; }
++  float range(float low, float high) { return low + (high - low) * unit(); }
++
++ private:
++  uint32_t state_;
++};
+diff --git a/firmware/main/apps/app_launcher/app_launcher.cpp b/firmware/main/apps/app_launcher/app_launcher.cpp
+index e1e3d20..59ad864 100644
+--- a/firmware/main/apps/app_launcher/app_launcher.cpp
++++ b/firmware/main/apps/app_launcher/app_launcher.cpp
+@@ -8,6 +8,8 @@
+ #include <mooncake.h>
+ #include <mooncake_log.h>
+ #include <stackchan/stackchan.h>
++#include <sdkconfig.h>
++#include <cstring>
+ #include <cstdint>
+ 
+ using namespace mooncake;
+@@ -26,10 +28,12 @@ void AppLauncher::onLauncherOpen()
+ 
+     LvglLockGuard lock;
+ 
+-    if (!_startup_checked && !GetHAL().isAppConfiged()) {
++    const bool body_configured = std::strlen(CONFIG_STACKCHAN_BODY_SERVER_URL) > 0;
++    if (!_startup_checked && !body_configured && !GetHAL().isAppConfiged()) {
+         mclog::tagInfo(getAppInfo().name, "app not configured, start startup worker");
+         _startup_worker = std::make_unique<setup_workers::StartupWorker>();
+     } else {
++        _startup_checked = true;
+         create_launcher_view();
+     }
+ }
+@@ -48,6 +52,14 @@ void AppLauncher::onLauncherRunning()
+     } else {
+         _view->update();
+         screensaver_update();
++        if (!_body_auto_opened_once) {
++            for (const auto& app : getAppProps()) {
++                if (app.info.name == "BODY" && openApp(app.appID)) {
++                    _body_auto_opened_once = true;
++                    break;
++                }
++            }
++        }
+     }
+ 
+     GetStackChan().update();
+diff --git a/firmware/main/apps/app_launcher/app_launcher.h b/firmware/main/apps/app_launcher/app_launcher.h
+index c62cca7..5c808bb 100644
+--- a/firmware/main/apps/app_launcher/app_launcher.h
++++ b/firmware/main/apps/app_launcher/app_launcher.h
+@@ -25,6 +25,7 @@ private:
+     std::unique_ptr<setup_workers::StartupWorker> _startup_worker;
+     uint32_t _screensaver_timecount = 0;
+     bool _startup_checked           = false;
++    bool _body_auto_opened_once      = false;
+ 
+     void create_launcher_view();
+     void screensaver_update();
+diff --git a/firmware/main/apps/app_setup/app_setup.cpp b/firmware/main/apps/app_setup/app_setup.cpp
+index eb14452..b81a070 100644
+--- a/firmware/main/apps/app_setup/app_setup.cpp
++++ b/firmware/main/apps/app_setup/app_setup.cpp
+@@ -10,10 +10,40 @@
+ #include <assets/assets.h>
+ #include <stackchan/stackchan.h>
+ #include <apps/common/common.h>
++#include <wifi_manager.h>
+ 
+ using namespace mooncake;
+ using namespace view;
+ using namespace setup_workers;
++using namespace smooth_ui_toolkit::lvgl_cpp;
++
++class BodyWifiSetupWorker : public WorkerBase {
++public:
++    BodyWifiSetupWorker()
++    {
++        auto& wifi = WifiManager::GetInstance();
++        if (!wifi.IsInitialized()) wifi.Initialize();
++        wifi.StartConfigAp();
++        _panel = std::make_unique<Container>(lv_screen_active());
++        _panel->setSize(320, 240);
++        _panel->align(LV_ALIGN_CENTER, 0, 0);
++        _panel->setBgColor(lv_color_hex(0xEDF4FF));
++        _label = std::make_unique<Label>(lv_screen_active());
++        _label->setTextFont(&lv_font_montserrat_16);
++        _label->setTextColor(lv_color_hex(0x26206A));
++        _label->setTextAlign(LV_TEXT_ALIGN_CENTER);
++        _label->align(LV_ALIGN_CENTER, 0, -12);
++        _label->setText(fmt::format("Wi-Fi Setup\n\nConnect phone Wi-Fi to:\n{}\n\nOpen browser:\n{}\n\nAfter saving, restart robot.",
++                                  wifi.GetApSsid(), wifi.GetApWebUrl()));
++    }
++    ~BodyWifiSetupWorker() override
++    {
++        WifiManager::GetInstance().StopConfigAp();
++    }
++private:
++    std::unique_ptr<Container> _panel;
++    std::unique_ptr<Label> _label;
++};
+ 
+ AppSetup::AppSetup()
+ {
+@@ -49,7 +79,7 @@ void AppSetup::onOpen()
+               [&]() {
+                   _destroy_menu    = true;
+                   _need_warm_reset = true;
+-                  _worker          = std::make_unique<WifiSetupWorker>();
++                  _worker          = std::make_unique<BodyWifiSetupWorker>();
+               }}},
+         },
+         {
+diff --git a/firmware/main/apps/apps.h b/firmware/main/apps/apps.h
+index 77cc9b7..1f866a2 100644
+--- a/firmware/main/apps/apps.h
++++ b/firmware/main/apps/apps.h
+@@ -7,6 +7,7 @@
+ #include "app_launcher/app_launcher.h"
+ #include "app_ai_agent/app_ai_agent.h"
+ #include "app_avatar/app_avatar.h"
++#include "app_body/app_body.h"
+ #include "app_setup/app_setup.h"
+ #include "app_espnow_ctrl/app_espnow_ctrl.h"
+ #include "app_app_center/app_app_center.h"
+diff --git a/firmware/main/hal/board/cores3_audio_codec.cc b/firmware/main/hal/board/cores3_audio_codec.cc
+index 2bfc451..edc26b0 100644
+--- a/firmware/main/hal/board/cores3_audio_codec.cc
++++ b/firmware/main/hal/board/cores3_audio_codec.cc
+@@ -239,8 +239,15 @@ int CoreS3AudioCodec::Read(int16_t* dest, int samples) {
+ }
+ 
+ int CoreS3AudioCodec::Write(const int16_t* data, int samples) {
+-    if (output_enabled_) {
+-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
++    if (!output_enabled_) return 0;
++    esp_err_t result = esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t));
++    if (result != ESP_OK) {
++        ESP_LOGE(TAG, "audio write failed: %s", esp_err_to_name(result));
++        return 0;
+     }
+     return samples;
+ }
++
++bool CoreS3AudioCodec::OutputPcm(const int16_t* data, int samples) {
++    return samples > 0 && Write(data, samples) == samples;
++}
+diff --git a/firmware/main/hal/board/cores3_audio_codec.h b/firmware/main/hal/board/cores3_audio_codec.h
+index 4b034b4..1963b52 100644
+--- a/firmware/main/hal/board/cores3_audio_codec.h
++++ b/firmware/main/hal/board/cores3_audio_codec.h
+@@ -32,6 +32,7 @@ public:
+     virtual void SetOutputVolume(int volume) override;
+     virtual void EnableInput(bool enable) override;
+     virtual void EnableOutput(bool enable) override;
++    bool OutputPcm(const int16_t* data, int samples);
+ };
+ 
+ #endif // _BOX_AUDIO_CODEC_H
+diff --git a/firmware/main/hal/board/stackchan.cc b/firmware/main/hal/board/stackchan.cc
+index 88963ff..c8b8da3 100644
+--- a/firmware/main/hal/board/stackchan.cc
++++ b/firmware/main/hal/board/stackchan.cc
+@@ -169,6 +169,42 @@ public:
+         // still counts even after the battery is full.
+         return current_direction != 2 || is_charging_done;
+     }
++
++    esp_err_t TryReadPowerState(bool& has_external_power, bool& is_discharging)
++    {
++        uint8_t power_status = 0;
++        const esp_err_t err  = TryReadRegs(0x01, &power_status, sizeof(power_status));
++        if (err != ESP_OK) {
++            return err;
++        }
++
++        const uint8_t current_direction = (power_status & 0b01100000) >> 5;
++        const bool is_charging_done     = (power_status & 0b00000111) == 0b00000100;
++        is_discharging                  = current_direction == 2;
++        has_external_power              = !is_discharging || is_charging_done;
++        return ESP_OK;
++    }
++
++    esp_err_t TryReadBatteryState(int& level, bool& is_charging, bool& is_discharging)
++    {
++        uint8_t power_status = 0;
++        esp_err_t err        = TryReadRegs(0x01, &power_status, sizeof(power_status));
++        if (err != ESP_OK) {
++            return err;
++        }
++
++        uint8_t battery_level = 0;
++        err = TryReadRegs(0xA4, &battery_level, sizeof(battery_level));
++        if (err != ESP_OK) {
++            return err;
++        }
++
++        const uint8_t current_direction = (power_status & 0b01100000) >> 5;
++        is_charging                     = current_direction == 1;
++        is_discharging                  = current_direction == 2;
++        level                           = battery_level;
++        return ESP_OK;
++    }
+ };
+ 
+ class CustomBacklight : public Backlight {
+@@ -325,6 +361,10 @@ private:
+     hal_bridge::XiaozhiConfig_t xiaozhi_config_;
+     bool last_power_save_enabled_      = false;
+     int64_t last_power_state_check_ms_ = 0;
++    int64_t last_power_state_error_log_ms_ = 0;
++    uint32_t power_state_read_failures_    = 0;
++    int64_t last_battery_error_log_ms_     = 0;
++    uint32_t battery_read_failures_        = 0;
+ 
+     bool ShouldEnablePowerSave(bool has_external_power, bool is_discharging) const
+     {
+@@ -353,7 +393,27 @@ private:
+         }
+         last_power_state_check_ms_ = now_ms;
+ 
+-        UpdatePowerSaveEnabled(pmic_->IsExternalPowerConnected(), pmic_->IsDischarging());
++        bool has_external_power = false;
++        bool is_discharging     = false;
++        const esp_err_t err     = pmic_->TryReadPowerState(has_external_power, is_discharging);
++        if (err != ESP_OK) {
++            ++power_state_read_failures_;
++            constexpr int64_t kErrorLogIntervalMs = 5000;
++            if (last_power_state_error_log_ms_ == 0 ||
++                (now_ms - last_power_state_error_log_ms_) >= kErrorLogIntervalMs) {
++                ESP_LOGW(TAG, "AXP2101 power status read failed (%s), skipped %lu sample(s)", esp_err_to_name(err),
++                         static_cast<unsigned long>(power_state_read_failures_));
++                last_power_state_error_log_ms_ = now_ms;
++            }
++            return;
++        }
++
++        if (power_state_read_failures_ != 0) {
++            ESP_LOGI(TAG, "AXP2101 power status read recovered after %lu skipped sample(s)",
++                     static_cast<unsigned long>(power_state_read_failures_));
++            power_state_read_failures_ = 0;
++        }
++        UpdatePowerSaveEnabled(has_external_power, is_discharging);
+     }
+ 
+     void InitializePowerSaveTimer()
+@@ -380,7 +440,7 @@ private:
+             GetBacklight()->RestoreBrightness();
+         });
+         power_save_timer_->OnShutdownRequest([this]() { pmic_->PowerOff(); });
+-        UpdatePowerSaveEnabled(pmic_->IsExternalPowerConnected(), pmic_->IsDischarging());
++        PollPowerSaveState();
+     }
+ 
+     void InitializeI2c()
+@@ -623,15 +683,25 @@ public:
+ 
+     virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override
+     {
+-        static bool last_discharging = false;
+-        charging                     = pmic_->IsCharging();
+-        discharging                  = pmic_->IsDischarging();
+-        if (discharging != last_discharging) {
+-            power_save_timer_->SetEnabled(discharging);
+-            last_discharging = discharging;
++        const esp_err_t err = pmic_->TryReadBatteryState(level, charging, discharging);
++        if (err != ESP_OK) {
++            ++battery_read_failures_;
++            const int64_t now_ms = esp_timer_get_time() / 1000;
++            constexpr int64_t kErrorLogIntervalMs = 5000;
++            if (last_battery_error_log_ms_ == 0 ||
++                (now_ms - last_battery_error_log_ms_) >= kErrorLogIntervalMs) {
++                ESP_LOGW(TAG, "AXP2101 battery read failed (%s), skipped %lu sample(s)", esp_err_to_name(err),
++                         static_cast<unsigned long>(battery_read_failures_));
++                last_battery_error_log_ms_ = now_ms;
++            }
++            return false;
+         }
+ 
+-        level = pmic_->GetBatteryLevel();
++        if (battery_read_failures_ != 0) {
++            ESP_LOGI(TAG, "AXP2101 battery read recovered after %lu skipped sample(s)",
++                     static_cast<unsigned long>(battery_read_failures_));
++            battery_read_failures_ = 0;
++        }
+         return true;
+     }
+ 
+diff --git a/firmware/main/hal/board/stackchan_camera.cc b/firmware/main/hal/board/stackchan_camera.cc
+index 5ae1912..f538428 100644
+--- a/firmware/main/hal/board/stackchan_camera.cc
++++ b/firmware/main/hal/board/stackchan_camera.cc
+@@ -393,6 +393,16 @@ void StackChanCamera::SetExplainUrl(const std::string& url, const std::string& t
+ }
+ 
+ bool StackChanCamera::Capture()
++{
++    return CaptureFrame(true);
++}
++
++bool StackChanCamera::CaptureForBody()
++{
++    return CaptureFrame(false);
++}
++
++bool StackChanCamera::CaptureFrame(bool preview)
+ {
+     if (encoder_thread_.joinable()) {
+         encoder_thread_.join();
+@@ -403,7 +413,7 @@ bool StackChanCamera::Capture()
+     }
+ 
+     // Play shutter sfx
+-    hal_bridge::app_play_sound(OGG_CAMERA_SHUTTER);
++    if (preview) hal_bridge::app_play_sound(OGG_CAMERA_SHUTTER);
+ 
+     for (int i = 0; i < 3; i++) {
+         struct v4l2_buffer buf = {};
+@@ -740,6 +750,8 @@ bool StackChanCamera::Capture()
+         }
+     }
+ 
++    if (!preview) return frame_.data != nullptr;
++
+     // 显示预览图片
+     auto display = dynamic_cast<LvglDisplay*>(Board::GetInstance().GetDisplay());
+     if (display != nullptr) {
+diff --git a/firmware/main/hal/board/stackchan_camera.h b/firmware/main/hal/board/stackchan_camera.h
+index 1f80c1f..d6e4d89 100644
+--- a/firmware/main/hal/board/stackchan_camera.h
++++ b/firmware/main/hal/board/stackchan_camera.h
+@@ -50,6 +50,7 @@ public:
+ 
+     virtual void SetExplainUrl(const std::string& url, const std::string& token);
+     virtual bool Capture() override;
++    bool CaptureForBody();
+     bool StreamCaptures();
+ 
+     // 翻转控制函数
+@@ -77,6 +78,8 @@ public:
+     {
+         return frame_.format;
+     }
++private:
++    bool CaptureFrame(bool preview);
+ };
+ 
+ #endif  // ndef CONFIG_IDF_TARGET_ESP32
+diff --git a/firmware/main/hal/hal_ble.cpp b/firmware/main/hal/hal_ble.cpp
+index 57df760..13795e2 100644
+--- a/firmware/main/hal/hal_ble.cpp
++++ b/firmware/main/hal/hal_ble.cpp
+@@ -34,7 +34,10 @@ static void _recordIncomingWritePayload(uint16_t len)
+ 
+ static bool _sendFragmentedNotify(BleNotifyCallback notify, const char* json_data, uint16_t json_len, const char* tag)
+ {
+-    const uint16_t usable_payload = _ble_dynamic_payload;
++    // A write's length is not the negotiated ATT MTU. Short handshake writes
++    // must not force otherwise-small JSON responses into binary fragments.
++    const uint16_t usable_payload = std::min<uint16_t>(
++        stackchan_ble_notify_payload_size(), STACKCHAN_MAX_JSON_LEN);
+ 
+     if (json_data == nullptr || json_len == 0) {
+         return true;
+@@ -464,7 +467,7 @@ private:
+         const char* ssid     = data["ssid"];
+         const char* password = data["password"];
+ 
+-        mclog::tagInfo(_tag, "get wifi config: {} / {}", ssid, password);
++        mclog::tagInfo(_tag, "received wifi configuration");
+ 
+         // Notify state: connecting
+         notify_state(0, "wifiConnecting");
+diff --git a/firmware/main/hal/hal_servo.cpp b/firmware/main/hal/hal_servo.cpp
+index a2429e2..f69708c 100644
+--- a/firmware/main/hal/hal_servo.cpp
++++ b/firmware/main/hal/hal_servo.cpp
+@@ -82,6 +82,14 @@ public:
+             return;
+         }
+ 
++        // Servo::update() releases torque while the head is resting.  A new
++        // animation must explicitly enable it again before writing positions;
++        // otherwise the logical animation runs while the physical head stays
++        // still.
++        if (!_torque_enabled) {
++            setTorqueEnabled(true);
++        }
++
+         check_mode(Mode::Position);
+         _scs_bus.WritePos(_config.id, mapped_angle, 20, 0);
+     }
+@@ -106,13 +114,16 @@ public:
+     {
+         int moving = _scs_bus.ReadMove(_config.id);
+         // mclog::tagInfo(_tag, "id: {} moving: {}", _id, moving);
+-        return moving != 0;
++        // The driver returns -1 when the servo does not answer.  Treating
++        // that value as true leaves every Body job stuck until its timeout.
++        return moving > 0;
+     }
+ 
+     void setTorqueEnabled(bool enabled) override
+     {
+         Servo::setTorqueEnabled(enabled);
+         _scs_bus.EnableTorque(_config.id, enabled ? 1 : 0);
++        _torque_enabled = enabled;
+         // mclog::tagInfo(_tag, "id: {} set torque: {}", _id, enabled);
+     }
+ 
+@@ -120,7 +131,10 @@ public:
+     {
+         int torque_enable = _scs_bus.ReadToqueEnable(_config.id);
+         // mclog::tagInfo(_tag, "id: {} torque enable: {}", _id, torque_enable);
+-        return torque_enable > 0;
++        if (torque_enable >= 0) {
++            _torque_enabled = torque_enable > 0;
++        }
++        return _torque_enabled;
+     }
+ 
+     void setCurrentAngleAsZero() override
+@@ -173,6 +187,7 @@ private:
+     Vector2i _runtime_raw_pos_limit;
+     int _zero_pos      = 0;
+     Mode _current_mode = Mode::Position;
++    bool _torque_enabled = false;
+ 
+     static constexpr uint32_t kStallFeedbackIntervalMs = 50;
+     static constexpr int kStallMinTargetDeltaRaw       = 8;
+diff --git a/firmware/main/hal/utils/bleprph/bleprph.h b/firmware/main/hal/utils/bleprph/bleprph.h
+index 8a14ef9..711615e 100644
+--- a/firmware/main/hal/utils/bleprph/bleprph.h
++++ b/firmware/main/hal/utils/bleprph/bleprph.h
+@@ -162,6 +162,7 @@ void stackchan_ble_set_conn_handle(uint16_t conn_handle);
+  * @return  true if connected, false otherwise
+  */
+ bool stackchan_ble_is_connected(void);
++uint16_t stackchan_ble_notify_payload_size(void);
+ 
+ void gatt_svr_register_cb(struct ble_gatt_register_ctxt *ctxt, void *arg);
+ int gatt_svr_init(bool use_alt_uuid);
+diff --git a/firmware/main/hal/utils/bleprph/gatt_svr.c b/firmware/main/hal/utils/bleprph/gatt_svr.c
+index 6f625aa..45dbc6a 100644
+--- a/firmware/main/hal/utils/bleprph/gatt_svr.c
++++ b/firmware/main/hal/utils/bleprph/gatt_svr.c
+@@ -225,8 +225,7 @@ static int stackchan_svc_access(uint16_t conn_handle, uint16_t attr_handle, stru
+                 rc = gatt_svr_write(ctxt->om, 0, STACKCHAN_MAX_JSON_LEN, stackchan_config_data, &stackchan_config_len);
+                 if (rc == 0) {
+                     stackchan_config_data[stackchan_config_len] = '\0';
+-                    MODLOG_DFLT(INFO, "Config data received (%d bytes): %s", stackchan_config_len,
+-                                stackchan_config_data);
++                    MODLOG_DFLT(INFO, "Config data received (%d bytes)", stackchan_config_len);
+ 
+                     /* Call user callback if registered */
+                     if (g_stackchan_callbacks.config_cb) {
+@@ -478,6 +477,13 @@ void stackchan_ble_set_conn_handle(uint16_t conn_handle)
+     MODLOG_DFLT(INFO, "Stack-Chan connection handle updated: %d", conn_handle);
+ }
+ 
++uint16_t stackchan_ble_notify_payload_size(void)
++{
++    if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE) return 20;
++    uint16_t mtu = ble_att_mtu(g_conn_handle);
++    return mtu > 3 ? mtu - 3 : 20;
++}
++
+ bool stackchan_ble_is_connected(void)
+ {
+     return (g_conn_handle != BLE_HS_CONN_HANDLE_NONE);
+diff --git a/firmware/main/hal/utils/wifi_connect/wifi_station.cc b/firmware/main/hal/utils/wifi_connect/wifi_station.cc
+index 080e00b..db32858 100644
+--- a/firmware/main/hal/utils/wifi_connect/wifi_station.cc
++++ b/firmware/main/hal/utils/wifi_connect/wifi_station.cc
+@@ -4,6 +4,7 @@
+ #include <esp_wifi.h>
+ #include <esp_system.h>
+ #include "ssid_manager.h"
++#include <wifi_manager.h>
+ 
+ #define TAG                  "StackChanWifiStation"
+ #define WIFI_EVENT_CONNECTED BIT0
+@@ -62,9 +63,11 @@ void StackChanWifiStation::Stop()
+     }
+ 
+     esp_wifi_stop();
+-    esp_wifi_deinit();
+-
++    if (station_netif_ != nullptr) {
++        esp_netif_destroy_default_wifi(station_netif_);
++    }
+     station_netif_ = nullptr;
++    is_started_ = false;
+ }
+ 
+ void StackChanWifiStation::OnConnect(std::function<void(const std::string& ssid)> on_connect)
+@@ -91,12 +94,17 @@ void StackChanWifiStation::Start()
+     esp_netif_init();
+     esp_event_loop_create_default();
+ 
++    // Normal Body networking already owns WIFI_STA_DEF. Hand off after its
++    // event handlers and scan timer have been stopped and its netif destroyed.
++    // Keep the shared driver initialized; credentials use SsidManager below.
++    auto& manager = WifiManager::GetInstance();
++    if (!manager.IsInitialized()) {
++        ESP_ERROR_CHECK(manager.Initialize() ? ESP_OK : ESP_FAIL);
++    }
++    manager.StopStation();
++    manager.StopConfigAp();
+     station_netif_ = esp_netif_create_default_wifi_sta();
+ 
+-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+-    cfg.nvs_enable         = true;  // Enable NVS to store credentials
+-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+-
+     ESP_ERROR_CHECK(esp_event_handler_instance_register(
+         WIFI_EVENT, ESP_EVENT_ANY_ID, &StackChanWifiStation::WifiEventHandler, this, &instance_any_id_));
+     ESP_ERROR_CHECK(esp_event_handler_instance_register(
+diff --git a/firmware/main/hal/utils/wifi_connect/wifi_station.h b/firmware/main/hal/utils/wifi_connect/wifi_station.h
+index 1545a63..2955778 100644
+--- a/firmware/main/hal/utils/wifi_connect/wifi_station.h
++++ b/firmware/main/hal/utils/wifi_connect/wifi_station.h
+@@ -1,5 +1,5 @@
+-#ifndef _WIFI_STATION_H_
+-#define _WIFI_STATION_H_
++#ifndef STACKCHAN_CONFIG_WIFI_STATION_H_
++#define STACKCHAN_CONFIG_WIFI_STATION_H_
+ 
+ #include <string>
+ #include <functional>
+@@ -58,4 +58,4 @@ private:
+     static void IpEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
+ };
+ 
+-#endif  // _WIFI_STATION_H_
++#endif  // STACKCHAN_CONFIG_WIFI_STATION_H_
+diff --git a/firmware/main/idf_component.yml b/firmware/main/idf_component.yml
+index f124751..4c0f541 100644
+--- a/firmware/main/idf_component.yml
++++ b/firmware/main/idf_component.yml
+@@ -23,7 +23,7 @@ dependencies:
+   78/esp-wifi-connect: ~3.1.1
+   espressif/esp_audio_effects: ~1.2.1
+   espressif/esp_audio_codec: ~2.4.1
+-  78/esp-ml307: ~3.6.4
++  78/esp-ml307: ==3.6.4
+   78/uart-eth-modem:
+     version: ~0.3.3
+     rules:
+diff --git a/firmware/main/main.cpp b/firmware/main/main.cpp
+index 3f11ed6..7521d11 100644
+--- a/firmware/main/main.cpp
++++ b/firmware/main/main.cpp
+@@ -9,6 +9,8 @@
+ #include <mooncake.h>
+ #include <apps/apps.h>
+ #include <hal/hal.h>
++#include <sdkconfig.h>
++#include <cstring>
+ 
+ using namespace mooncake;
+ using namespace smooth_ui_toolkit;
+@@ -26,18 +28,23 @@ extern "C" void app_main(void)
+     ui_hal::on_delay([](uint32_t ms) { GetHAL().delay(ms); });
+     ui_hal::on_get_tick([]() { return GetHAL().millis(); });
+ 
+-    const bool skip_mooncake =
++    const bool body_configured = std::strlen(CONFIG_STACKCHAN_BODY_SERVER_URL) > 0;
++    const bool skip_mooncake = !body_configured &&
+         GetHAL().getXiaozhiConfig().startAiAgentOnBoot && GetHAL().getWarmRebootTarget() < 0;
+ 
+     if (!skip_mooncake) {
+         // Install apps
+         GetMooncake().installApp(std::make_unique<AppLauncher>());
+-        GetMooncake().installApp(std::make_unique<AppAiAgent>());
+-        GetMooncake().installApp(std::make_unique<AppAvatar>());
+-        GetMooncake().installApp(std::make_unique<AppEspnowControl>());
+-        GetMooncake().installApp(std::make_unique<AppAppCenter>());
+-        GetMooncake().installApp(std::make_unique<AppEzdata>());
+-        GetMooncake().installApp(std::make_unique<AppDance>());
++        if (body_configured) {
++            GetMooncake().installApp(std::make_unique<AppBody>());
++        } else {
++            GetMooncake().installApp(std::make_unique<AppAiAgent>());
++            GetMooncake().installApp(std::make_unique<AppAvatar>());
++            GetMooncake().installApp(std::make_unique<AppEspnowControl>());
++            GetMooncake().installApp(std::make_unique<AppAppCenter>());
++            GetMooncake().installApp(std::make_unique<AppEzdata>());
++            GetMooncake().installApp(std::make_unique<AppDance>());
++        }
+         GetMooncake().installApp(std::make_unique<AppSetup>());
+ 
+         // Main loop
+@@ -47,7 +54,7 @@ extern "C" void app_main(void)
+ 
+             GetMooncake().update();
+ 
+-            if (GetHAL().isXiaozhiStartRequested()) {
++            if (!body_configured && GetHAL().isXiaozhiStartRequested()) {
+                 break;
+             }
+         }
+diff --git a/firmware/main/stackchan/animation/animation.h b/firmware/main/stackchan/animation/animation.h
+index 7b45d42..ef21464 100644
+--- a/firmware/main/stackchan/animation/animation.h
++++ b/firmware/main/stackchan/animation/animation.h
+@@ -20,7 +20,7 @@ struct FeatureKeyframe {
+     uitk::Vector2i position;
+     int rotation;
+     int weight;
+-    int size;
++    int size = 0;
+ 
+     FeatureKeyframe(int x = 0, int y = 0, int rotation = 0, int weight = 0)
+         : position(x, y), rotation(rotation), weight(weight)
+diff --git a/firmware/main/stackchan/modifiers/breath.h b/firmware/main/stackchan/modifiers/breath.h
+index 84e3c8c..4c5646e 100644
+--- a/firmware/main/stackchan/modifiers/breath.h
++++ b/firmware/main/stackchan/modifiers/breath.h
+@@ -38,6 +38,14 @@ public:
+     {
+         if (!stackchan.hasAvatar()) return;
+ 
++        if (stackchan.avatar().isModifyLocked()) {
++            // AppBody resets the feature positions when taking the lock. Drop
++            // the previous relative offset so breathing resumes from that new
++            // baseline instead of applying a stale inverse delta.
++            _last_applied_offset = 0;
++            return;
++        }
++
+         uint32_t now = GetHAL().millis();
+ 
+         // 销毁逻辑
+diff --git a/firmware/main/stackchan/modifiers/head_pet.h b/firmware/main/stackchan/modifiers/head_pet.h
+index 7548767..72a8d3a 100644
+--- a/firmware/main/stackchan/modifiers/head_pet.h
++++ b/firmware/main/stackchan/modifiers/head_pet.h
+@@ -9,8 +9,10 @@
+ #include "../utils/random.h"
+ #include <smooth_ui_toolkit.hpp>
+ #include <hal/hal.h>
++#include <atomic>
+ #include <cstdint>
+ #include <memory>
++#include <functional>
+ 
+ namespace stackchan {
+ 
+@@ -20,14 +22,22 @@ namespace stackchan {
+  */
+ class HeadPetModifier : public Modifier {
+ public:
+-    HeadPetModifier(uint32_t restoreDelayMs = 3000) : _restore_delay_ms(restoreDelayMs)
++    HeadPetModifier(uint32_t restoreDelayMs = 3000, std::function<bool(HeadPetGesture)> intercept = {}) : _restore_delay_ms(restoreDelayMs)
+     {
+         // 绑定信号
+-        _signal_connection = GetHAL().onHeadPetGesture.connect([this](HeadPetGesture gesture) {
+-            if (gesture == HeadPetGesture::SwipeForward || gesture == HeadPetGesture::SwipeBackward) {
+-                _event_swipe = true;
++        _signal_connection = GetHAL().onHeadPetGesture.connect([this, intercept](HeadPetGesture gesture) {
++            if (intercept && intercept(gesture)) {
++                _event_press.store(false);
++                _event_swipe.store(false);
++                _event_release.store(false);
++                return;
++            }
++            if (gesture == HeadPetGesture::Press) {
++                _event_press.store(true);
++            } else if (gesture == HeadPetGesture::SwipeForward || gesture == HeadPetGesture::SwipeBackward) {
++                _event_swipe.store(true);
+             } else if (gesture == HeadPetGesture::Release) {
+-                _event_release = true;
++                _event_release.store(true);
+             }
+         });
+     }
+@@ -41,17 +51,36 @@ public:
+     {
+         uint32_t now = GetHAL().millis();
+ 
++        // Remote performances own the face and servos while both locks are
++        // held. Cancel any partial pet gesture without disconnecting the
++        // sensor callback from another task.
++        if (stackchan.avatar().isModifyLocked() || stackchan.motion().isModifyLocked()) {
++            _event_press.store(false);
++            _event_swipe.store(false);
++            _event_release.store(false);
++            _in_happy_state = false;
++            _is_waiting_restore = false;
++            _heart_decorator_id = -1;
++            _shy_decorator_id = -1;
++            return;
++        }
++
++        // A simple touch should already feel responsive; a swipe adds another,
++        // stronger pet reaction below.
++        if (_event_press.exchange(false)) {
++            handle_press(stackchan);
++            _is_waiting_restore = false;
++        }
++
+         // 处理“被抚摸中”事件
+-        if (_event_swipe) {
+-            _event_swipe = false;
++        if (_event_swipe.exchange(false)) {
+             handle_swipe(stackchan);
+             // 只要在摸，就推迟恢复时间
+             _is_waiting_restore = false;
+         }
+ 
+         // 处理“手松开”事件
+-        if (_event_release) {
+-            _event_release = false;
++        if (_event_release.exchange(false)) {
+             if (_in_happy_state) {
+                 _is_waiting_restore = true;
+                 _restore_tick       = now + _restore_delay_ms;
+@@ -66,18 +95,39 @@ public:
+     }
+ 
+ private:
++    void handle_press(Modifiable& stackchan)
++    {
++        auto& avatar = stackchan.avatar();
++        remember_original_state(stackchan);
++        avatar.setEmotion(avatar::Emotion::Happy);
++        const int duration = 1200;
++        avatar.removeDecorator(_shy_decorator_id);
++        _shy_decorator_id =
++            avatar.addDecorator(std::make_unique<avatar::ShyDecorator>(lv_screen_active(), duration));
++
++        auto& motion = stackchan.motion();
++        if (!motion.isModifyLocked() && !motion.isMoving()) {
++            const int yaw = Random::getInstance().getInt(-80, 80);
++            motion.moveWithSpeed(yaw, uitk::clamp(_prev_pitch + 130, 0, 540), 320);
++        }
++    }
++
++    void remember_original_state(Modifiable& stackchan)
++    {
++        if (_in_happy_state) return;
++        _in_happy_state = true;
++        _prev_emotion = stackchan.avatar().getEmotion();
++        const auto angles = stackchan.motion().getCurrentAngles();
++        _prev_yaw = angles.x;
++        _prev_pitch = angles.y;
++    }
++
+     void handle_swipe(Modifiable& stackchan)
+     {
+         auto& avatar = stackchan.avatar();
+ 
+         // 首次进入开心状态，记录原始信息
+-        if (!_in_happy_state) {
+-            _in_happy_state = true;
+-            _prev_emotion   = avatar.getEmotion();
+-            auto angles     = stackchan.motion().getCurrentAngles();
+-            _prev_yaw       = angles.x;
+-            _prev_pitch     = angles.y;
+-        }
++        remember_original_state(stackchan);
+ 
+         // 视觉反馈
+         avatar.setEmotion(avatar::Emotion::Happy);
+@@ -142,8 +192,9 @@ private:
+ 
+     // 信号相关
+     int _signal_connection;
+-    volatile bool _event_swipe   = false;
+-    volatile bool _event_release = false;
++    std::atomic_bool _event_press{false};
++    std::atomic_bool _event_swipe{false};
++    std::atomic_bool _event_release{false};
+ 
+     // 状态机相关
+     bool _in_happy_state     = false;
+diff --git a/firmware/main/stackchan/modifiers/idle_expression.h b/firmware/main/stackchan/modifiers/idle_expression.h
+index 91395e8..86e2c9b 100644
+--- a/firmware/main/stackchan/modifiers/idle_expression.h
++++ b/firmware/main/stackchan/modifiers/idle_expression.h
+@@ -18,10 +18,11 @@ namespace stackchan {
+  */
+ class IdleExpressionModifier : public Modifier {
+ public:
+-    IdleExpressionModifier(uint32_t interval_min = 2000, uint32_t interval_max = 6000)
++    IdleExpressionModifier(uint32_t interval_min = 2000, uint32_t interval_max = 6000,
++                           uint32_t initial_delay_ms = 500)
+         : _interval_min(interval_min), _interval_max(interval_max)
+     {
+-        _next_tick = GetHAL().millis() + 500;
++        _next_tick = GetHAL().millis() + initial_delay_ms;
+     }
+ 
+     void _update(Modifiable& stackchan) override
+diff --git a/firmware/main/stackchan/modifiers/idle_motion.h b/firmware/main/stackchan/modifiers/idle_motion.h
+index e756fa6..153a145 100644
+--- a/firmware/main/stackchan/modifiers/idle_motion.h
++++ b/firmware/main/stackchan/modifiers/idle_motion.h
+@@ -19,10 +19,11 @@ namespace stackchan {
+  */
+ class IdleMotionModifier : public Modifier {
+ public:
+-    IdleMotionModifier(uint32_t interval_min = 4000, uint32_t interval_max = 8000)
++    IdleMotionModifier(uint32_t interval_min = 4000, uint32_t interval_max = 8000,
++                       uint32_t initial_delay_ms = 1000)
+         : _interval_min(interval_min), _interval_max(interval_max)
+     {
+-        _next_tick = GetHAL().millis() + 1000;  // 启动 1 秒后开始第一次动作
++        _next_tick = GetHAL().millis() + initial_delay_ms;
+     }
+ 
+     void pause()
+diff --git a/firmware/main/stackchan/modifiers/speaking.h b/firmware/main/stackchan/modifiers/speaking.h
+index 08c4545..e350174 100644
+--- a/firmware/main/stackchan/modifiers/speaking.h
++++ b/firmware/main/stackchan/modifiers/speaking.h
+@@ -8,6 +8,7 @@
+ #include "../utils/random.h"
+ #include <smooth_ui_toolkit.hpp>
+ #include <hal/hal.h>
++#include <algorithm>
+ #include <cstdint>
+ 
+ namespace stackchan {
+@@ -19,8 +20,10 @@ public:
+      * @param mouthIntervalMs 嘴巴开合频率（默认 180ms）
+      * @param enableMotion 是否在说话时伴随头部微动
+      */
+-    SpeakingModifier(uint32_t destroyAfterMs = 0, uint32_t mouthIntervalMs = 180, bool enableMotion = true)
+-        : _mouth_interval_ms(mouthIntervalMs), _enable_motion(enableMotion)
++    SpeakingModifier(uint32_t destroyAfterMs = 0, uint32_t mouthIntervalMs = 180, bool enableMotion = true,
++                     bool enableMouth = true, uint8_t motionAmplitudePercent = 100)
++        : _mouth_interval_ms(mouthIntervalMs), _enable_motion(enableMotion), _enable_mouth(enableMouth),
++          _motion_amplitude_percent(std::min<uint8_t>(motionAmplitudePercent, 100))
+     {
+         uint32_t now = GetHAL().millis();
+ 
+@@ -41,6 +44,19 @@ public:
+         _need_get_prev_angles = true;
+     }
+ 
++    // A scripted gesture can defer the optional head motion until it has
++    // completed. This does not affect the separately controlled mouth.
++    void setMotionEnabled(bool enabled)
++    {
++        if (_enable_motion == enabled) return;
++
++        _enable_motion = enabled;
++        if (enabled) {
++            _need_get_prev_angles = true;
++            _next_motion_tick = GetHAL().millis() + Random::getInstance().getInt(1000, 2000);
++        }
++    }
++
+     void _update(Modifiable& stackchan) override
+     {
+         if (!stackchan.hasAvatar()) {
+@@ -51,13 +67,13 @@ public:
+ 
+         // 检查销毁逻辑
+         if (_has_lifetime && now >= _destroy_at) {
+-            stackchan.avatar().mouth().setWeight(0);  // 闭嘴
++            if (_enable_mouth) stackchan.avatar().mouth().setWeight(0);  // 闭嘴
+             requestDestroy();
+             return;
+         }
+ 
+         // 嘴巴开合动画
+-        if (now >= _next_mouth_tick) {
++        if (_enable_mouth && now >= _next_mouth_tick) {
+             _next_mouth_tick = now + _mouth_interval_ms;
+             animate_mouth(stackchan.avatar());
+         }
+@@ -114,16 +130,21 @@ private:
+ 
+         if (action < 5) {
+             // 动作 A：轻微点头 (Nod)
+-            target_pitch += Random::getInstance().getInt(-20, 50);
++            target_pitch += scaled(Random::getInstance().getInt(-20, 50));
+         } else {
+             // 动作 B：轻微摆头 (Yaw drift)
+-            target_yaw += Random::getInstance().getInt(-40, 40);
+-            target_pitch += Random::getInstance().getInt(-20, 20);
++            target_yaw += scaled(Random::getInstance().getInt(-40, 40));
++            target_pitch += scaled(Random::getInstance().getInt(-20, 20));
+         }
+ 
+         motion.moveWithSpeed(target_yaw, target_pitch, speed);
+     }
+ 
++    int32_t scaled(int32_t value) const
++    {
++        return value * _motion_amplitude_percent / 100;
++    }
++
+     // 配置常量
+     const int _open_min_weight  = 40;
+     const int _open_max_weight  = 80;
+@@ -138,6 +159,8 @@ private:
+ 
+     bool _has_lifetime         = false;
+     bool _enable_motion        = false;
++    bool _enable_mouth         = true;
++    uint8_t _motion_amplitude_percent = 100;
+     bool _is_mouth_open        = false;
+     bool _need_get_prev_angles = true;
+ 
+diff --git a/firmware/patches/esp_ssl.cc b/firmware/patches/esp_ssl.cc
+new file mode 100644
+index 0000000..f64e9c6
+--- /dev/null
++++ b/firmware/patches/esp_ssl.cc
+@@ -0,0 +1,206 @@
++/*
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Derived from 78/esp-ml307 - https://github.com/78/esp-ml307
++ *   src/esp/esp_ssl.cc (Apache License 2.0)
++ *   upstream revision: 7bc2fd6d7a892f5536697677894e050ff0349a74 (3.6.4)
++ *
++ * MODIFIED for the StackChan Body patch:
++ *   - Connect() now resolves the host once and tries every IPv4 address in
++ *     turn, keeping the original hostname in esp_tls_cfg_t::common_name so SNI
++ *     and certificate verification still use the hostname, not the address.
++ *     Upstream hands the hostname straight to esp_tls_conn_new_sync(), which
++ *     only ever reaches the first addrinfo result.
++ *   - Preserves the upstream 3.6.4 bool interface. Connection logs omit
++ *     hostnames and addresses; every endpoint attempt carries a timeout.
++ *
++ * This file is copied over managed_components/78__esp-ml307/src/esp/esp_ssl.cc
++ * at build time (see firmware/CMakeLists.txt). Keep this notice when
++ * redistributing, and ship the Apache-2.0 license text alongside it.
++ */
++#include "esp_ssl.h"
++#include <esp_log.h>
++#include <esp_crt_bundle.h>
++#include <lwip/inet.h>
++#include <lwip/netdb.h>
++#include <algorithm>
++#include <cstring>
++#include <string>
++#include <unistd.h>
++#include <vector>
++
++static const char *TAG = "EspSsl";
++
++EspSsl::EspSsl() {
++    event_group_ = xEventGroupCreate();
++}
++
++EspSsl::~EspSsl() {
++    Disconnect();
++
++    if (event_group_ != nullptr) {
++        vEventGroupDelete(event_group_);
++        event_group_ = nullptr;
++    }
++}
++
++bool EspSsl::Connect(const std::string& host, int port) {
++    if (tls_client_ != nullptr) {
++        ESP_LOGE(TAG, "tls client has been initialized");
++        return false;
++    }
++
++    // esp-tls connects only to the first addrinfo result. Some mobile/ISP
++    // routes cannot reach one Cloudflare anycast address while another A
++    // record works, so resolve once and try every IPv4 address. Keep the
++    // original hostname as common_name for both SNI and certificate checks.
++    std::vector<std::string> endpoints;
++    addrinfo hints = {};
++    hints.ai_family = AF_INET;
++    hints.ai_socktype = SOCK_STREAM;
++    addrinfo* result = nullptr;
++    if (getaddrinfo(host.c_str(), nullptr, &hints, &result) == 0) {
++        for (auto* item = result; item != nullptr; item = item->ai_next) {
++            if (item->ai_family != AF_INET) continue;
++            char address[INET_ADDRSTRLEN] = {};
++            const auto* socket_address = reinterpret_cast<const sockaddr_in*>(item->ai_addr);
++            if (inet_ntop(AF_INET, &socket_address->sin_addr, address, sizeof(address))) {
++                if (std::find(endpoints.begin(), endpoints.end(), address) == endpoints.end()) {
++                    endpoints.emplace_back(address);
++                }
++            }
++        }
++        freeaddrinfo(result);
++    }
++    if (endpoints.empty()) endpoints.push_back(host);
++
++    for (const auto& endpoint : endpoints) {
++        tls_client_ = esp_tls_init();
++        if (tls_client_ == nullptr) {
++            ESP_LOGE(TAG, "Failed to initialize TLS");
++            return false;
++        }
++
++        esp_tls_cfg_t cfg = {};
++        cfg.crt_bundle_attach = esp_crt_bundle_attach;
++        cfg.common_name = host.c_str();
++        cfg.addr_family = ESP_TLS_AF_INET;
++        cfg.timeout_ms = 20000;
++
++        ESP_LOGI(TAG, "Trying TLS endpoint");
++        const int ret = esp_tls_conn_new_sync(
++            endpoint.c_str(), endpoint.length(), port, &cfg, tls_client_);
++        if (ret == 1) {
++            ESP_LOGI(TAG, "TLS connected");
++            connected_ = true;
++            xEventGroupClearBits(event_group_, ESP_SSL_EVENT_RECEIVE_TASK_EXIT);
++            xTaskCreate([](void* arg) {
++                EspSsl* ssl = (EspSsl*)arg;
++                ssl->ReceiveTask();
++                xEventGroupSetBits(ssl->event_group_, ESP_SSL_EVENT_RECEIVE_TASK_EXIT);
++                vTaskDelete(NULL);
++            }, "ssl_receive", 4096, this, 1, &receive_task_handle_);
++            return true;
++        }
++
++        esp_tls_error_handle_t last_error;
++        if (esp_tls_get_error_handle(tls_client_, &last_error) == ESP_OK) {
++            int error_code, error_flags;
++            const esp_err_t err = esp_tls_get_and_clear_last_error(
++                last_error, &error_code, &error_flags);
++            last_error_ = err;
++            ESP_LOGW(TAG, "TLS endpoint failed, code=0x%x", err);
++        } else {
++            last_error_ = -1;
++        }
++        esp_tls_conn_destroy(tls_client_);
++        tls_client_ = nullptr;
++    }
++
++    ESP_LOGE(TAG, "All TLS endpoints failed");
++    return false;
++}
++
++void EspSsl::Disconnect() {
++    connected_ = false;
++
++    // Close socket if it is open
++    if (tls_client_ != nullptr) {
++        int sockfd;
++        ESP_ERROR_CHECK(esp_tls_get_conn_sockfd(tls_client_, &sockfd));
++        if (sockfd >= 0) {
++            close(sockfd);
++        }
++
++        auto bits = xEventGroupWaitBits(event_group_, ESP_SSL_EVENT_RECEIVE_TASK_EXIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(10000));
++        if (!(bits & ESP_SSL_EVENT_RECEIVE_TASK_EXIT)) {
++            ESP_LOGE(TAG, "Failed to wait for receive task exit");
++        }
++
++        esp_tls_conn_destroy(tls_client_);
++        tls_client_ = nullptr;
++    }
++}
++
++/* CONFIG_MBEDTLS_SSL_RENEGOTIATION should be disabled in sdkconfig.
++ * Otherwise, invalid memory access may be triggered.
++ */
++int EspSsl::Send(const std::string& data) {
++    if (!connected_) {
++        ESP_LOGE(TAG, "Not connected");
++        return -1;
++    }
++
++    size_t total_sent = 0;
++    size_t data_size = data.size();
++    const char* data_ptr = data.data();
++
++    while (total_sent < data_size) {
++        int ret = esp_tls_conn_write(tls_client_, data_ptr + total_sent, data_size - total_sent);
++
++        if (ret == ESP_TLS_ERR_SSL_WANT_WRITE) {
++            continue;
++        }
++
++        if (ret <= 0) {
++            ESP_LOGE(TAG, "SSL send failed: ret=%d, errno=%d", ret, errno);
++            return ret;
++        }
++
++        total_sent += ret;
++    }
++
++    return total_sent;
++}
++
++void EspSsl::ReceiveTask() {
++    std::string data;
++    while (connected_) {
++        data.resize(1500);
++        int ret = esp_tls_conn_read(tls_client_, data.data(), data.size());
++
++        if (ret == ESP_TLS_ERR_SSL_WANT_READ) {
++            continue;
++        }
++
++        if (ret <= 0) {
++            if (ret < 0) {
++                ESP_LOGE(TAG, "SSL receive failed: %d", ret);
++            }
++            connected_ = false;
++            if (disconnect_callback_) {
++                disconnect_callback_();
++            }
++            break;
++        }
++
++        if (stream_callback_) {
++            data.resize(ret);
++            stream_callback_(data);
++        }
++    }
++}
++
++int EspSsl::GetLastError() {
++    return last_error_;
++}
+diff --git a/firmware/sdkconfig.defaults.local.example b/firmware/sdkconfig.defaults.local.example
+new file mode 100644
+index 0000000..b0408b8
+--- /dev/null
++++ b/firmware/sdkconfig.defaults.local.example
+@@ -0,0 +1,6 @@
++# Copy this file to sdkconfig.defaults.local and replace the placeholders.
++# Never commit the actual token. The app is available in the launcher after flashing.
++CONFIG_STACKCHAN_BODY_SERVER_URL="https://body.example.com"
++CONFIG_STACKCHAN_BODY_AUDIO_URL="https://body-audio-fallback.example.com"
++CONFIG_STACKCHAN_BODY_DEVICE_TOKEN="replace-with-long-random-device-token"
++CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
